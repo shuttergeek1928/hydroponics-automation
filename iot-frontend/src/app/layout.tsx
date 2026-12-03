@@ -3,6 +3,8 @@ import type { Metadata } from "next";
 import { Inter, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import SidebarLayout from "@/components/layout/SidebarLayout";
+import { ToastProvider } from "@/components/ui/Toast";
+import { RealtimeProvider } from "@/lib/realtime";
 
 const inter = Inter({
   variable: "--font-sans",
@@ -18,7 +20,8 @@ const jetbrainsMono = JetBrains_Mono({
 
 export const metadata: Metadata = {
   title: "HydroFlow — Premium Hydroponics Automation",
-  description: "Advanced monitoring and automated climate control dashboard for modern hydroponic agriculture.",
+  description:
+    "Advanced monitoring and automated climate control dashboard for modern hydroponic agriculture.",
 };
 
 export default function RootLayout({
@@ -33,9 +36,11 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <body className="min-h-full flex flex-col font-sans bg-surface text-text antialiased">
-        <SidebarLayout>
-          {children}
-        </SidebarLayout>
+        <ToastProvider>
+          <RealtimeProvider>
+            <SidebarLayout>{children}</SidebarLayout>
+          </RealtimeProvider>
+        </ToastProvider>
       </body>
     </html>
   );

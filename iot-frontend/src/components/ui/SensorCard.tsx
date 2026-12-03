@@ -80,6 +80,11 @@ const getAutoIcon = (name: string): LucideIcon => {
   return Activity;
 };
 
+function renderSensorIcon(name: string, PropIcon?: LucideIcon) {
+  const Icon = PropIcon || getAutoIcon(name);
+  return <Icon size={18} className="stroke-[2px]" />;
+}
+
 export const SensorCard: React.FC<SensorCardProps> = ({
   name,
   value,
@@ -96,7 +101,6 @@ export const SensorCard: React.FC<SensorCardProps> = ({
   const config = statusColors[status] || statusColors.optimal;
   const TrendIcon = trendIcons[trend]?.icon || ArrowRight;
   const trendConfig = trendIcons[trend] || trendIcons.stable;
-  const SensorIcon = PropIcon || getAutoIcon(name);
 
   // Sparkline Component Inside
   const renderSparkline = () => {
@@ -159,7 +163,7 @@ export const SensorCard: React.FC<SensorCardProps> = ({
       <div className="flex items-start justify-between mb-3 relative z-10">
         <div className="flex items-center gap-2">
           <div className={clsx("p-2 rounded-lg bg-white border border-gray-100 shadow-sm text-gray-600")}>
-            <SensorIcon size={18} className="stroke-[2px]" />
+            {renderSensorIcon(name, PropIcon)}
           </div>
           <span className="text-sm font-medium text-gray-500 tracking-tight truncate max-w-[120px]">
             {name}

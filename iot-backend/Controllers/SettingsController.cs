@@ -1,9 +1,11 @@
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using IoTBackend.Data;
 using IoTBackend.Models;
-using System.Linq;
-using System.Threading.Tasks;
+using IoTBackend.Services;
 
 namespace IoTBackend.Controllers
 {
@@ -12,53 +14,46 @@ namespace IoTBackend.Controllers
     public class SettingsController : ControllerBase
     {
         private readonly IoTDbContext _context;
+        private readonly IRealtimeBroadcaster _broadcaster;
 
-        public SettingsController(IoTDbContext context)
+        public SettingsController(IoTDbContext context, IRealtimeBroadcaster broadcaster)
         {
             _context = context;
+            _broadcaster = broadcaster;
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetSettings()
+        public async Task<IActionResult> GetSettings(CancellationToken ct)
         {
-            var settings = await _context.SystemSettings.FirstOrDefaultAsync();
-
-            if (settings == null)
-            {
-                settings = new SystemSettings
-                {
-                    BackendUrl = "http://localhost:5119",
-                    UseMock = false,
-                    CalibrationPhOffset = 0.0f,
-                    CalibrationTdsFactor = 1.0f,
-                    PhMin = 5.5f,
-                    PhMax = 6.5f,
-                    TdsMin = 800f,
-                    TdsMax = 1200f,
-                    TempMin = 18.0f,
-                    TempMax = 23.0f,
-                    WaterLevelMin = 70f,
-                    HumidityMin = 50f,
-                    HumidityMax = 70f
-                };
-
-                _context.SystemSettings.Add(settings);
-                await _context.SaveChangesAsync();
-            }
+            var settings = await _context.SystemSettings
+                .AsNoTracking()
+                .OrderBy(s => s.Id)
+                .FirstOrDefaultAsync(ct) ?? new SystemSettings();
 
             return Ok(settings);
         }
 
         [HttpPut]
-        public async Task<IActionResult> UpdateSettings([FromBody] SystemSettings newSettings)
+        public async Task<IActionResult> UpdateSettings([FromBody] SystemSettings newSettings, CancellationToken ct)
         {
-            var settings = await _context.SystemSettings.FirstOrDefaultAsync();
+            if (newSettings.PhMin >= newSettings.PhMax ||
+                newSettings.TdsMin >= newSettings.TdsMax ||
+                newSettings.TempMin >= newSettings.TempMax ||
+                newSettings.HumidityMin >= newSettings.HumidityMax ||
+                newSettings.WaterLevelMin < 0f || newSettings.WaterLevelMin > 100f ||
+                newSettings.CalibrationTdsFactor <= 0f)
+            {
+                return BadRequest(new { message = "Invalid threshold or calibration ranges." });
+            }
+
+            var settings = await _context.SystemSettings.OrderBy(s => s.Id).FirstOrDefaultAsync(ct);
 
             if (settings == null)
             {
-                newSettings.Id = 0; // Ensure it writes correctly
+                newSettings.Id = 0;
                 _context.SystemSettings.Add(newSettings);
-                await _context.SaveChangesAsync();
+                await _context.SaveChangesAsync(ct);
+                await _broadcaster.BroadcastSettingsUpdatedAsync(newSettings, ct);
                 return Ok(newSettings);
             }
 
@@ -76,7 +71,8 @@ namespace IoTBackend.Controllers
             settings.HumidityMin = newSettings.HumidityMin;
             settings.HumidityMax = newSettings.HumidityMax;
 
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
+            await _broadcaster.BroadcastSettingsUpdatedAsync(settings, ct);
             return Ok(settings);
         }
     }

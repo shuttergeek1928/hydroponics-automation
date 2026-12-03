@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React from "react";
 import {
   ResponsiveContainer,
   AreaChart,
@@ -10,8 +10,10 @@ import {
   CartesianGrid,
   Tooltip,
   Legend,
+  type LegendPayload,
 } from "recharts";
 import { format, parseISO, isValid } from "date-fns";
+import { useHydrated } from "@/lib/utils";
 
 export interface ChartSeries {
   key: string;
@@ -21,14 +23,122 @@ export interface ChartSeries {
   yAxisId?: "left" | "right";
 }
 
+export type ChartDatum = Record<string, string | number | boolean | null | undefined>;
+
 interface SensorChartProps {
-  data: any[];
+  data: ChartDatum[];
   series: ChartSeries[];
   xAxisKey?: string;
   height?: number | string;
   grid?: boolean;
   className?: string;
 }
+
+interface TooltipPayloadItem {
+  dataKey?: string | number;
+  name?: string;
+  value?: string | number;
+  color?: string;
+}
+
+interface CustomTooltipProps {
+  active?: boolean;
+  payload?: TooltipPayloadItem[];
+  label?: string | number;
+  series: ChartSeries[];
+}
+
+const CustomTooltip: React.FC<CustomTooltipProps> = ({
+  active,
+  payload,
+  label,
+  series,
+}) => {
+  if (!active || !payload || payload.length === 0) {
+    return null;
+  }
+
+  let formattedLabel = String(label ?? "");
+  try {
+    const date =
+      typeof label === "number" ? new Date(label) : parseISO(String(label ?? ""));
+    if (isValid(date)) {
+      formattedLabel = format(date, "MMM dd, yyyy HH:mm:ss");
+    }
+  } catch {
+    // Fallback to raw label
+  }
+
+  return (
+    <div className="glassmorphism-card p-3 rounded-lg border border-gray-200 shadow-lg text-xs flex flex-col gap-1.5 font-sans min-w-[150px] relative z-50">
+      <p className="font-semibold text-gray-500 mb-0.5 border-b border-gray-100 pb-1">
+        {formattedLabel}
+      </p>
+      {payload.map((item, index) => {
+        const currentSeries = series.find((s) => s.key === String(item.dataKey));
+        const unit = currentSeries ? currentSeries.unit : "";
+        const name = currentSeries ? currentSeries.name : item.name;
+        return (
+          <div key={index} className="flex items-center justify-between gap-4">
+            <span className="flex items-center gap-1.5 text-gray-600 font-medium">
+              <span
+                className="w-2.5 h-2.5 rounded-full border border-white"
+                style={{ backgroundColor: item.color }}
+              />
+              {name}:
+            </span>
+            <span className="font-bold font-mono text-gray-800">
+              {item.value} {unit}
+            </span>
+          </div>
+        );
+      })}
+    </div>
+  );
+};
+
+interface CustomLegendProps {
+  payload?: ReadonlyArray<LegendPayload>;
+  series: ChartSeries[];
+}
+
+const CustomLegend: React.FC<CustomLegendProps> = ({ payload = [], series }) => (
+  <div className="flex justify-center flex-wrap gap-x-6 gap-y-2 mt-4 select-none">
+    {payload.map((entry, index) => {
+      const key =
+        typeof entry.dataKey === "string" || typeof entry.dataKey === "number"
+          ? String(entry.dataKey)
+          : "";
+      const currentSeries = series.find((s) => s.key === key);
+      return (
+        <div
+          key={`item-${index}`}
+          className="flex items-center gap-2 text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-default"
+        >
+          <span
+            className="w-3.5 h-2 rounded-sm"
+            style={{ backgroundColor: entry.color }}
+          />
+          <span>
+            {currentSeries?.name || entry.value} ({currentSeries?.unit})
+          </span>
+        </div>
+      );
+    })}
+  </div>
+);
+
+const formatXAxis = (tickItem: string | number): string => {
+  try {
+    const date = typeof tickItem === "number" ? new Date(tickItem) : parseISO(tickItem);
+    if (isValid(date)) {
+      return format(date, "HH:mm");
+    }
+    return String(tickItem);
+  } catch {
+    return String(tickItem);
+  }
+};
 
 export const SensorChart: React.FC<SensorChartProps> = ({
   data,
@@ -38,90 +148,7 @@ export const SensorChart: React.FC<SensorChartProps> = ({
   grid = true,
   className,
 }) => {
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
-
-  const formatXAxis = (tickItem: any) => {
-    try {
-      const date = typeof tickItem === "number" ? new Date(tickItem) : parseISO(tickItem);
-      if (isValid(date)) {
-        return format(date, "HH:mm");
-      }
-      return String(tickItem);
-    } catch {
-      return String(tickItem);
-    }
-  };
-
-  const CustomTooltip = ({ active, payload, label }: any) => {
-    if (active && payload && payload.length) {
-      let formattedLabel = String(label);
-      try {
-        const date = typeof label === "number" ? new Date(label) : parseISO(label);
-        if (isValid(date)) {
-          formattedLabel = format(date, "MMM dd, yyyy HH:mm:ss");
-        }
-      } catch {
-        // Fallback to raw label
-      }
-
-      return (
-        <div className="glassmorphism-card p-3 rounded-lg border border-gray-150 shadow-lg text-xs flex flex-col gap-1.5 font-sans min-w-[150px] relative z-50">
-          <p className="font-semibold text-gray-500 mb-0.5 border-b border-gray-100 pb-1">
-            {formattedLabel}
-          </p>
-          {payload.map((item: any, index: number) => {
-            const currentSeries = series.find((s) => s.key === item.dataKey);
-            const unit = currentSeries ? currentSeries.unit : "";
-            const name = currentSeries ? currentSeries.name : item.name;
-            return (
-              <div key={index} className="flex items-center justify-between gap-4">
-                <span className="flex items-center gap-1.5 text-gray-600 font-medium">
-                  <span
-                    className="w-2.5 h-2.5 rounded-full border border-white"
-                    style={{ backgroundColor: item.color }}
-                  />
-                  {name}:
-                </span>
-                <span className="font-bold font-mono text-gray-800">
-                  {item.value} {unit}
-                </span>
-              </div>
-            );
-          })}
-        </div>
-      );
-    }
-    return null;
-  };
-
-  const renderCustomLegend = (props: any) => {
-    const { payload } = props;
-    return (
-      <div className="flex justify-center flex-wrap gap-x-6 gap-y-2 mt-4 select-none">
-        {payload.map((entry: any, index: number) => {
-          const currentSeries = series.find((s) => s.key === entry.dataKey);
-          return (
-            <div
-              key={`item-${index}`}
-              className="flex items-center gap-2 text-xs font-semibold text-gray-500 hover:text-gray-800 transition-colors cursor-default"
-            >
-              <span
-                className="w-3.5 h-2 rounded-sm"
-                style={{ backgroundColor: entry.color }}
-              />
-              <span>
-                {currentSeries?.name || entry.value} ({currentSeries?.unit})
-              </span>
-            </div>
-          );
-        })}
-      </div>
-    );
-  };
+  const mounted = useHydrated();
 
   if (!mounted) {
     return (
@@ -194,7 +221,7 @@ export const SensorChart: React.FC<SensorChartProps> = ({
             />
           )}
 
-          <Tooltip content={<CustomTooltip />} />
+          <Tooltip content={<CustomTooltip series={series} />} />
 
           {series.map((s) => (
             <Area
@@ -216,7 +243,7 @@ export const SensorChart: React.FC<SensorChartProps> = ({
             />
           ))}
 
-          <Legend content={renderCustomLegend} />
+          <Legend content={(props) => <CustomLegend payload={props.payload} series={series} />} />
         </AreaChart>
       </ResponsiveContainer>
     </div>

@@ -1,52 +1,115 @@
-import { 
-  Device, 
-  SensorReading, 
-  DeviceCommand, 
-  HydroSystem, 
-  AlertLog, 
-  AutomationSchedule, 
-  SystemStats,
+import type {
+  Alert,
+  AlertLog,
+  AutomationSchedule,
+  CircuitLayoutDto,
+  Device,
+  DeviceCommand,
+  DeviceStatus,
+  GrowthObservation,
+  HydroSystem,
+  Schedule,
+  SensorData,
+  SensorReading,
+  SimulatedNodeState,
+  SimulatedPinState,
+  SimulatorPinPatch,
+  SimulatorSerialLog,
   SystemSettings,
-  GrowthObservation
+  SystemStats,
+  SystemType,
 } from './types';
-import { 
-  mockDevices, 
-  mockSystems, 
-  mockCommands, 
-  mockAlerts, 
+import {
+  mockDevices,
+  mockSystems,
+  mockCommands,
+  mockAlerts,
   mockSchedules,
   generateSensorHistory,
-  generateReadingAtTime
+  generateReadingAtTime,
 } from './mock-data';
 
-// Helper: Determine dynamic mode based on localStorage settings
+const DEFAULT_BACKEND_URL = 'http://localhost:5119';
+
+export const DEFAULT_SETTINGS: SystemSettings = {
+  backendUrl: DEFAULT_BACKEND_URL,
+  useMock: false,
+  calibrationPhOffset: 0.0,
+  calibrationTdsFactor: 1.0,
+  phMin: 5.5,
+  phMax: 6.5,
+  tdsMin: 800,
+  tdsMax: 1200,
+  tempMin: 18.0,
+  tempMax: 23.0,
+  waterLevelMin: 70,
+  humidityMin: 50,
+  humidityMax: 70,
+};
+
+export function normalizeBaseUrl(rawUrl?: string | null): string {
+  const candidate = (rawUrl || '').trim();
+  if (!candidate) return DEFAULT_BACKEND_URL;
+  let cleaned = candidate.replace(/\/+$/, '');
+  if (cleaned.toLowerCase().endsWith('/api')) {
+    cleaned = cleaned.slice(0, -4).replace(/\/+$/, '');
+  }
+  return cleaned || DEFAULT_BACKEND_URL;
+}
+
 export function getUseMock(): boolean {
-  if (typeof window === 'undefined') return true;
-  const settings = localStorage.getItem('hf_settings');
-  if (settings) {
-    try {
-      return JSON.parse(settings).useMock;
-    } catch (e) {}
+  if (typeof window !== 'undefined') {
+    const raw = localStorage.getItem('hf_settings');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.useMock === 'boolean') {
+          return parsed.useMock;
+        }
+      } catch {
+        // Ignore malformed settings JSON
+      }
+    }
   }
-  return process.env.NEXT_PUBLIC_USE_MOCK === 'false' ? false : true;
+  return process.env.NEXT_PUBLIC_USE_MOCK === 'true';
 }
 
-// Helper: Determine dynamic backend URL
 export function getBaseUrl(): string {
-  if (typeof window === 'undefined') return 'http://localhost:5119';
-  const settings = localStorage.getItem('hf_settings');
-  if (settings) {
-    try {
-      return JSON.parse(settings).backendUrl;
-    } catch (e) {}
+  if (typeof window !== 'undefined') {
+    const raw = localStorage.getItem('hf_settings');
+    if (raw) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed?.backendUrl === 'string' && parsed.backendUrl.trim()) {
+          return normalizeBaseUrl(parsed.backendUrl);
+        }
+      } catch {
+        // Ignore malformed settings JSON
+      }
+    }
   }
-  return 'http://localhost:5119';
+  return normalizeBaseUrl(process.env.NEXT_PUBLIC_API_URL || DEFAULT_BACKEND_URL);
 }
 
-// Artificial delay to simulate network latency for loading skeletons
-const delay = (ms = 300) => new Promise(resolve => setTimeout(resolve, ms));
+export function normalizeDevice(d: Partial<Device> & { deviceId: string }): Device {
+  return {
+    id: d.id,
+    deviceId: d.deviceId,
+    name: d.name || d.deviceId,
+    system: d.system || 'NFT',
+    isOnline: Boolean(d.isOnline),
+    isSimulated: d.isSimulated,
+    ipAddress: d.ipAddress,
+    macAddress: d.macAddress,
+    firmwareVersion: d.firmwareVersion,
+    activeSensors: d.activeSensors,
+    lastSeen: d.lastSeen || new Date().toISOString(),
+    createdAt: d.createdAt,
+    sensorReadings: Array.isArray(d.sensorReadings) ? d.sensorReadings : [],
+    commands: Array.isArray(d.commands) ? d.commands : [],
+  };
+}
 
-// Helper for HTTP requests in real mode
 async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   const url = `${getBaseUrl()}${path}`;
   const response = await fetch(url, {
@@ -57,15 +120,25 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
     },
   });
   if (!response.ok) {
-    throw new Error(`API Error: ${response.status} ${response.statusText}`);
+    const detail = await response.text().catch(() => '');
+    throw new Error(
+      `API Error: ${response.status} ${response.statusText}${detail ? ` — ${detail}` : ''}`
+    );
   }
-  return response.json() as Promise<T>;
+  if (response.status === 204) {
+    return undefined as T;
+  }
+  const text = await response.text();
+  if (!text) {
+    return undefined as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 // Initialize LocalStorage Mock Database
 function initMockDb() {
   if (typeof window === 'undefined') return;
-  
+
   if (!localStorage.getItem('hydroflow_devices')) {
     localStorage.setItem('hydroflow_devices', JSON.stringify(mockDevices));
   }
@@ -83,12 +156,16 @@ function initMockDb() {
   }
 }
 
-// Read/Write helper utilities
 function getStoredItem<T>(key: string, fallback: T): T {
   if (typeof window === 'undefined') return fallback;
   initMockDb();
   const data = localStorage.getItem(key);
-  return data ? JSON.parse(data) : fallback;
+  if (!data) return fallback;
+  try {
+    return JSON.parse(data) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 function setStoredItem<T>(key: string, value: T): void {
@@ -96,31 +173,47 @@ function setStoredItem<T>(key: string, value: T): void {
   localStorage.setItem(key, JSON.stringify(value));
 }
 
-// Override simulated telemetry readings based on user manual commands
+// Override simulated telemetry readings based on user manual commands and calibration settings
 function applyCommandOverrides(deviceId: string, readings: SensorReading[]): SensorReading[] {
   const commands = getStoredItem<DeviceCommand[]>('hydroflow_commands', []);
-  
-  // Sort executed commands chronologically
+  const settings = getSettings();
+  const phOffset = Number.isFinite(settings.calibrationPhOffset)
+    ? settings.calibrationPhOffset
+    : 0;
+  const tdsFactor = Number.isFinite(settings.calibrationTdsFactor)
+    ? settings.calibrationTdsFactor
+    : 1;
+
   const deviceCommands = commands
-    .filter(c => (c.deviceId === deviceId || c.deviceId === 'all') && c.status === 'Executed')
+    .filter((c) => (c.deviceId === deviceId || c.deviceId === 'all') && c.status === 'Executed')
     .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
-  if (deviceCommands.length === 0) return readings;
-
-  return readings.map(reading => {
+  return readings.map((reading) => {
     const readingTime = new Date(reading.timestamp).getTime();
 
-    // Find latest LED command executed before this reading's timestamp
-    const activeLedCmd = [...deviceCommands]
-      .reverse()
-      .find(c => c.commandType === 'led' && new Date(c.createdAt).getTime() <= readingTime);
+    const activeLedCmd =
+      deviceCommands.length > 0
+        ? [...deviceCommands]
+            .reverse()
+            .find((c) => c.commandType === 'led' && new Date(c.createdAt).getTime() <= readingTime)
+        : undefined;
 
-    // Find latest Pump command executed before this reading's timestamp
-    const activePumpCmd = [...deviceCommands]
-      .reverse()
-      .find(c => (c.commandType === 'pump' || c.commandType === 'pump_duration') && new Date(c.createdAt).getTime() <= readingTime);
+    const activePumpCmd =
+      deviceCommands.length > 0
+        ? [...deviceCommands]
+            .reverse()
+            .find(
+              (c) =>
+                (c.commandType === 'pump' || c.commandType === 'pump_duration') &&
+                new Date(c.createdAt).getTime() <= readingTime
+            )
+        : undefined;
 
-    const updatedReading = { ...reading };
+    const updatedReading: SensorReading = {
+      ...reading,
+      ph: Number((reading.ph + phOffset).toFixed(2)),
+      tds: Number((reading.tds * tdsFactor).toFixed(1)),
+    };
 
     if (activeLedCmd) {
       updatedReading.ledState = activeLedCmd.commandValue === 'on' ? 'on' : 'off';
@@ -128,12 +221,9 @@ function applyCommandOverrides(deviceId: string, readings: SensorReading[]): Sen
     if (activePumpCmd) {
       if (activePumpCmd.commandType === 'pump_duration') {
         const cmdTime = new Date(activePumpCmd.createdAt).getTime();
-        const durationMs = parseInt(activePumpCmd.commandValue) * 60 * 1000;
-        if (readingTime >= cmdTime && readingTime <= cmdTime + durationMs) {
-          updatedReading.pumpState = 'on';
-        } else {
-          updatedReading.pumpState = 'off';
-        }
+        const durationMs = (parseInt(activePumpCmd.commandValue, 10) || 0) * 1000;
+        updatedReading.pumpState =
+          readingTime >= cmdTime && readingTime <= cmdTime + durationMs ? 'on' : 'off';
       } else {
         updatedReading.pumpState = activePumpCmd.commandValue === 'on' ? 'on' : 'off';
       }
@@ -144,79 +234,129 @@ function applyCommandOverrides(deviceId: string, readings: SensorReading[]): Sen
 }
 
 // ==========================================
-// API CLIENT IMPLEMENTATIONS
+// DEVICES & TELEMETRY
 // ==========================================
 
 export async function getDevices(): Promise<Device[]> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(200);
+  if (getUseMock()) {
     const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
-    // Hydrate each device with its latest reading
-    return Promise.all(devices.map(async (d) => {
-      const latest = await getLatestReading(d.deviceId);
-      return {
-        ...d,
-        sensorReadings: [latest]
-      };
-    }));
+    return Promise.all(
+      devices.map(async (d) => {
+        const latest = await getLatestReading(d.deviceId);
+        return normalizeDevice({
+          ...d,
+          lastSeen: d.isOnline ? new Date().toISOString() : d.lastSeen,
+          sensorReadings: [latest],
+        });
+      })
+    );
   }
-  return apiFetch<Device[]>('/api/devices');
+  const devices = await apiFetch<Device[]>('/api/devices');
+  return Array.isArray(devices) ? devices.map(normalizeDevice) : [];
 }
 
 export async function getDeviceById(deviceId: string): Promise<Device | null> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(200);
+  if (getUseMock()) {
     const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
-    const found = devices.find(d => d.deviceId === deviceId);
+    const found = devices.find((d) => d.deviceId === deviceId);
     if (!found) return null;
 
     const history = await getSensorHistory(deviceId, 24);
     const commands = await getCommands(deviceId);
 
-    return {
+    return normalizeDevice({
       ...found,
+      lastSeen: found.isOnline ? new Date().toISOString() : found.lastSeen,
       sensorReadings: history,
-      commands: commands
-    };
+      commands,
+    });
   }
-  return apiFetch<Device | null>(`/api/devices/${deviceId}`);
+  try {
+    const device = await apiFetch<Device | null>(`/api/devices/${encodeURIComponent(deviceId)}`);
+    return device ? normalizeDevice(device) : null;
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('404')) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export async function updateDevice(
+  deviceId: string,
+  data: { name: string; system: string }
+): Promise<Device> {
+  if (getUseMock()) {
+    const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
+    let updatedDevice: Device | null = null;
+    const next = devices.map((d) => {
+      if (d.deviceId === deviceId) {
+        updatedDevice = normalizeDevice({ ...d, name: data.name, system: data.system });
+        return updatedDevice;
+      }
+      return d;
+    });
+    setStoredItem('hydroflow_devices', next);
+    if (!updatedDevice) {
+      throw new Error(`Device ${deviceId} not found`);
+    }
+    return updatedDevice;
+  }
+  const updated = await apiFetch<Device>(`/api/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  });
+  return normalizeDevice(updated);
+}
+
+export async function deleteDevice(deviceId: string): Promise<void> {
+  if (getUseMock()) {
+    const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
+    setStoredItem(
+      'hydroflow_devices',
+      devices.filter((d) => d.deviceId !== deviceId)
+    );
+    return;
+  }
+  await apiFetch<void>(`/api/devices/${encodeURIComponent(deviceId)}`, {
+    method: 'DELETE',
+  });
 }
 
 export async function getLatestReading(deviceId: string): Promise<SensorReading> {
-  const useMock = getUseMock();
-  if (useMock) {
+  if (getUseMock()) {
     const rawReading = generateReadingAtTime(deviceId, new Date());
     const [overridden] = applyCommandOverrides(deviceId, [rawReading]);
     return overridden;
   }
-  return apiFetch<SensorReading>(`/api/devices/${deviceId}/telemetry/latest`);
+  return apiFetch<SensorReading>(`/api/devices/${encodeURIComponent(deviceId)}/telemetry/latest`);
 }
 
 export async function getSensorHistory(deviceId: string, hours = 24): Promise<SensorReading[]> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(400);
-    const rawHistory = generateSensorHistory(deviceId, hours);
+  if (getUseMock()) {
+    const rawHistory = generateSensorHistory(deviceId, hours, 120);
     return applyCommandOverrides(deviceId, rawHistory);
   }
-  return apiFetch<SensorReading[]>(`/api/devices/${deviceId}/telemetry?hours=${hours}`);
+  return apiFetch<SensorReading[]>(
+    `/api/devices/${encodeURIComponent(deviceId)}/telemetry?hours=${hours}`
+  );
 }
 
+// ==========================================
+// COMMANDS
+// ==========================================
+
 export async function queueCommand(
-  deviceId: string, 
-  commandType: DeviceCommand['commandType'], 
+  deviceId: string,
+  commandType: DeviceCommand['commandType'],
   commandValue: string
 ): Promise<DeviceCommand> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(350);
+  if (getUseMock()) {
     const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
-    const targetDevice = devices.find(d => d.deviceId === deviceId);
-    
+    const targetDevice = devices.find((d) => d.deviceId === deviceId);
+
     const newCommand: DeviceCommand = {
-      id: `cmd-${Math.random().toString(36).substr(2, 9)}`,
+      id: `cmd-${Math.random().toString(36).slice(2, 11)}`,
       deviceId,
       commandType,
       commandValue,
@@ -226,13 +366,15 @@ export async function queueCommand(
 
     if (deviceId !== 'all' && !targetDevice) {
       newCommand.status = 'Failed';
+      newCommand.response = 'Target device not found';
       return newCommand;
     }
 
     if (targetDevice && !targetDevice.isOnline) {
       newCommand.status = 'Failed';
       newCommand.executedAt = new Date().toISOString();
-      
+      newCommand.response = 'Device offline';
+
       const commands = getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
       setStoredItem('hydroflow_commands', [newCommand, ...commands]);
       return newCommand;
@@ -240,6 +382,7 @@ export async function queueCommand(
 
     newCommand.status = 'Executed';
     newCommand.executedAt = new Date().toISOString();
+    newCommand.response = 'Executed in mock mode';
 
     const commands = getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
     setStoredItem('hydroflow_commands', [newCommand, ...commands]);
@@ -247,133 +390,238 @@ export async function queueCommand(
     return newCommand;
   }
 
-  return apiFetch<DeviceCommand>(`/api/devices/${deviceId}/commands`, {
+  return apiFetch<DeviceCommand>(`/api/devices/${encodeURIComponent(deviceId)}/commands`, {
     method: 'POST',
     body: JSON.stringify({ commandType, commandValue }),
   });
 }
 
-// Synchronous operations using localStorage cache for seamless React rendering
+export async function getCommands(deviceId?: string): Promise<DeviceCommand[]> {
+  if (getUseMock()) {
+    const commands = getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
+    return deviceId ? commands.filter((c) => c.deviceId === deviceId) : commands;
+  }
+  const path = deviceId
+    ? `/api/devices/${encodeURIComponent(deviceId)}/commands`
+    : '/api/commands/queue';
+  return apiFetch<DeviceCommand[]>(path);
+}
+
+export async function fetchCommandsQueue(): Promise<DeviceCommand[]> {
+  if (getUseMock()) {
+    return getActiveCommandsQueue();
+  }
+  const data = await apiFetch<DeviceCommand[]>('/api/commands/queue');
+  setStoredItem('hydroflow_commands', data);
+  return data;
+}
+
+export function getActiveCommandsQueue(): DeviceCommand[] {
+  return getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
+}
+
+export async function clearActiveCommandsQueue(): Promise<void> {
+  setStoredItem('hydroflow_commands', []);
+  if (!getUseMock()) {
+    await apiFetch<void>('/api/commands/queue', { method: 'DELETE' });
+  }
+}
+
+// ==========================================
+// ALERTS
+// ==========================================
+
+export async function fetchAlerts(): Promise<AlertLog[]> {
+  if (getUseMock()) {
+    return getAlerts();
+  }
+  const data = await apiFetch<AlertLog[]>('/api/alerts');
+  setStoredItem('hydroflow_alerts', data);
+  return data;
+}
+
 export function getAlerts(): AlertLog[] {
   return getStoredItem<AlertLog[]>('hydroflow_alerts', mockAlerts);
 }
 
-export function dismissAlert(alertId: string): void {
+export async function dismissAlert(alertId: string): Promise<void> {
   const alerts = getStoredItem<AlertLog[]>('hydroflow_alerts', mockAlerts);
-  const updated = alerts.map(a => a.id === alertId ? { ...a, resolved: true, resolvedAt: new Date().toISOString() } : a);
+  const updated = alerts.map((a) =>
+    a.id === alertId ? { ...a, resolved: true, resolvedAt: new Date().toISOString() } : a
+  );
   setStoredItem('hydroflow_alerts', updated);
-  
-  const useMock = getUseMock();
-  if (!useMock) {
-    apiFetch(`/api/alerts/${alertId}/resolve`, { method: 'POST' }).catch(console.error);
+
+  if (!getUseMock()) {
+    await apiFetch<void>(`/api/alerts/${encodeURIComponent(alertId)}/resolve`, {
+      method: 'POST',
+    });
   }
 }
 
-export function clearResolvedAlerts(): void {
+export async function clearResolvedAlerts(): Promise<void> {
   const alerts = getStoredItem<AlertLog[]>('hydroflow_alerts', mockAlerts);
-  const updated = alerts.filter(a => !a.resolved);
+  const updated = alerts.filter((a) => !a.resolved);
   setStoredItem('hydroflow_alerts', updated);
-  
-  const useMock = getUseMock();
-  if (!useMock) {
-    apiFetch('/api/alerts/resolved', { method: 'DELETE' }).catch(console.error);
+
+  if (!getUseMock()) {
+    await apiFetch<void>('/api/alerts/resolved', { method: 'DELETE' });
   }
+}
+
+// ==========================================
+// SCHEDULES
+// ==========================================
+
+export async function fetchSchedules(): Promise<AutomationSchedule[]> {
+  if (getUseMock()) {
+    return getSchedules();
+  }
+  const data = await apiFetch<AutomationSchedule[]>('/api/schedules');
+  setStoredItem('hydroflow_schedules', data);
+  return data;
 }
 
 export function getSchedules(): AutomationSchedule[] {
   return getStoredItem<AutomationSchedule[]>('hydroflow_schedules', mockSchedules);
 }
 
-export function toggleSchedule(id: string, active: boolean): void {
+export async function toggleSchedule(id: string, active: boolean): Promise<void> {
   const schedules = getStoredItem<AutomationSchedule[]>('hydroflow_schedules', mockSchedules);
-  const updated = schedules.map(s => s.id === id ? { ...s, active } : s);
+  const updated = schedules.map((s) => (s.id === id ? { ...s, active } : s));
   setStoredItem('hydroflow_schedules', updated);
-  
-  const useMock = getUseMock();
-  if (!useMock) {
-    const target = updated.find(s => s.id === id);
-    if (target) {
-      apiFetch(`/api/schedules/${id}`, {
-        method: 'PUT',
-        body: JSON.stringify(target)
-      }).catch(console.error);
-    }
+
+  if (!getUseMock()) {
+    const target = updated.find((s) => s.id === id);
+    await apiFetch<AutomationSchedule>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(target ?? { id, active }),
+    });
   }
 }
 
-export function addSchedule(newSch: Omit<AutomationSchedule, 'id'>): void {
+export async function addSchedule(
+  newSch: Omit<AutomationSchedule, 'id'>
+): Promise<AutomationSchedule> {
   const schedules = getStoredItem<AutomationSchedule[]>('hydroflow_schedules', mockSchedules);
-  const created: AutomationSchedule = {
-    ...newSch,
-    id: `sch-${Math.random().toString(36).substr(2, 9)}`,
-  };
-  const updated = [...schedules, created];
-  setStoredItem('hydroflow_schedules', updated);
-  
-  const useMock = getUseMock();
-  if (!useMock) {
-    apiFetch('/api/schedules', {
-      method: 'POST',
-      body: JSON.stringify(created)
-    }).catch(console.error);
+
+  if (getUseMock()) {
+    const created: AutomationSchedule = {
+      ...newSch,
+      id: `sch-${Math.random().toString(36).slice(2, 11)}`,
+    };
+    setStoredItem('hydroflow_schedules', [...schedules, created]);
+    return created;
+  }
+
+  const created = await apiFetch<AutomationSchedule>('/api/schedules', {
+    method: 'POST',
+    body: JSON.stringify(newSch),
+  });
+  setStoredItem('hydroflow_schedules', [...schedules, created]);
+  return created;
+}
+
+export async function deleteSchedule(id: string): Promise<void> {
+  const schedules = getStoredItem<AutomationSchedule[]>('hydroflow_schedules', mockSchedules);
+  setStoredItem(
+    'hydroflow_schedules',
+    schedules.filter((s) => s.id !== id)
+  );
+
+  if (!getUseMock()) {
+    await apiFetch<void>(`/api/schedules/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   }
 }
+
+// ==========================================
+// SETTINGS
+// ==========================================
 
 export function getSettings(): SystemSettings {
-  const defaultSettings: SystemSettings = {
-    backendUrl: 'http://localhost:5119',
-    useMock: true,
-    calibrationPhOffset: 0.0,
-    calibrationTdsFactor: 1.0,
-    phMin: 5.5,
-    phMax: 6.5,
-    tdsMin: 800,
-    tdsMax: 1200,
-    tempMin: 18.0,
-    tempMax: 23.0,
-    waterLevelMin: 70,
-    humidityMin: 50,
-    humidityMax: 70
+  const stored = getStoredItem<Partial<SystemSettings>>('hf_settings', DEFAULT_SETTINGS);
+  const merged: SystemSettings = {
+    ...DEFAULT_SETTINGS,
+    ...stored,
+    useMock:
+      typeof stored?.useMock === 'boolean'
+        ? stored.useMock
+        : process.env.NEXT_PUBLIC_USE_MOCK === 'true',
+    backendUrl: normalizeBaseUrl(
+      stored?.backendUrl || process.env.NEXT_PUBLIC_API_URL || DEFAULT_BACKEND_URL
+    ),
   };
-  return getStoredItem<SystemSettings>('hf_settings', defaultSettings);
+  return merged;
 }
 
-export function updateSettings(newSettings: Partial<SystemSettings>): void {
-  const current = getSettings();
-  const updated = { ...current, ...newSettings };
-  setStoredItem('hf_settings', updated);
-  
-  const useMock = getUseMock();
-  if (!useMock) {
-    apiFetch('/api/settings', {
-      method: 'PUT',
-      body: JSON.stringify(updated)
-    }).catch(console.error);
+export async function fetchSettings(): Promise<SystemSettings> {
+  const local = getSettings();
+  if (getUseMock()) {
+    return local;
   }
+  const remote = await apiFetch<Partial<SystemSettings>>('/api/settings');
+  const merged: SystemSettings = {
+    ...local,
+    ...remote,
+    backendUrl: local.backendUrl,
+    useMock: local.useMock,
+  };
+  setStoredItem('hf_settings', merged);
+  return merged;
 }
+
+export async function updateSettings(
+  newSettings: Partial<SystemSettings>
+): Promise<SystemSettings> {
+  const current = getSettings();
+  const updated: SystemSettings = {
+    ...current,
+    ...newSettings,
+    backendUrl: normalizeBaseUrl(
+      newSettings.backendUrl !== undefined ? newSettings.backendUrl : current.backendUrl
+    ),
+  };
+  setStoredItem('hf_settings', updated);
+
+  if (!updated.useMock) {
+    await apiFetch<SystemSettings>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(updated),
+    });
+  }
+
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('hf:settings-changed', { detail: updated }));
+  }
+
+  return updated;
+}
+
+// ==========================================
+// STATS & CSV
+// ==========================================
 
 export async function getSystemStats(): Promise<SystemStats> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(200);
+  if (getUseMock()) {
     const devices = getStoredItem<Device[]>('hydroflow_devices', mockDevices);
-    const onlineDevs = devices.filter(d => d.isOnline);
-    
-    const latestReadings = await Promise.all(
-      onlineDevs.map(d => getLatestReading(d.deviceId))
-    );
-    
-    const validPh = latestReadings.map(r => r.ph).filter(v => v !== undefined);
-    const validTds = latestReadings.map(r => r.tds).filter(v => v !== undefined);
-    const validTemp = latestReadings.map(r => r.temperature).filter(v => v !== undefined);
-    const validDo = latestReadings.map(r => r.dissolvedOxygen).filter(v => v !== undefined);
+    const onlineDevs = devices.filter((d) => d.isOnline);
 
-    const avg = (arr: number[]) => arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+    const latestReadings = await Promise.all(
+      onlineDevs.map((d) => getLatestReading(d.deviceId))
+    );
+
+    const validPh = latestReadings.map((r) => r.ph).filter((v) => v !== undefined);
+    const validTds = latestReadings.map((r) => r.tds).filter((v) => v !== undefined);
+    const validTemp = latestReadings.map((r) => r.temperature).filter((v) => v !== undefined);
+    const validDo = latestReadings.map((r) => r.dissolvedOxygen).filter((v) => v !== undefined);
+
+    const avg = (arr: number[]) => (arr.length ? arr.reduce((a, b) => a + b, 0) / arr.length : 0);
 
     return {
-      totalSystems: 4,
-      activeSystems: 3,
-      alertSystems: 1,
+      totalSystems: devices.length,
+      activeSystems: onlineDevs.length,
+      alertSystems: getAlerts().filter((a) => !a.resolved).length,
       onlineDevices: onlineDevs.length,
       offlineDevices: devices.length - onlineDevs.length,
       averagePh: avg(validPh),
@@ -383,20 +631,6 @@ export async function getSystemStats(): Promise<SystemStats> {
     };
   }
   return apiFetch<SystemStats>('/api/stats');
-}
-
-export async function getCommands(deviceId?: string): Promise<DeviceCommand[]> {
-  const useMock = getUseMock();
-  if (useMock) {
-    await delay(200);
-    const commands = getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
-    if (deviceId) {
-      return commands.filter(c => c.deviceId === deviceId);
-    }
-    return commands;
-  }
-  const path = deviceId ? `/api/devices/${deviceId}/commands` : '/api/commands';
-  return apiFetch<DeviceCommand[]>(path);
 }
 
 export function generateCsvExport(device: Device): string {
@@ -411,10 +645,10 @@ export function generateCsvExport(device: Device): string {
     'Ambient Temp (°C)',
     'Humidity (%)',
     'Pump State',
-    'LED State'
+    'LED State',
   ];
-  
-  const rows = readings.map(r => [
+
+  const rows = readings.map((r) => [
     r.timestamp,
     r.ph,
     r.tds,
@@ -424,54 +658,60 @@ export function generateCsvExport(device: Device): string {
     r.ambientTemp,
     r.humidity,
     r.pumpState,
-    r.ledState
+    r.ledState,
   ]);
 
-  const csvContent = [
+  return [
     headers.join(','),
-    ...rows.map(row => row.map(val => typeof val === 'string' ? `"${val}"` : val).join(','))
+    ...rows.map((row) =>
+      row.map((val) => (typeof val === 'string' ? `"${val.replace(/"/g, '""')}"` : val)).join(',')
+    ),
   ].join('\n');
-
-  return csvContent;
 }
 
-export function getActiveCommandsQueue(): DeviceCommand[] {
-  return getStoredItem<DeviceCommand[]>('hydroflow_commands', mockCommands);
-}
+// ==========================================
+// CIRCUIT LAYOUT
+// ==========================================
 
-export function clearActiveCommandsQueue(): void {
-  setStoredItem('hydroflow_commands', []);
-  const useMock = getUseMock();
-  if (!useMock) {
-    apiFetch('/api/commands/queue', { method: 'DELETE' }).catch(console.error);
-  }
-}
-
-export async function getCircuitLayout(deviceId: string) {
-  const useMock = getUseMock();
-  if (useMock) {
+export async function getCircuitLayout(deviceId: string): Promise<CircuitLayoutDto | null> {
+  if (getUseMock()) {
+    if (typeof window === 'undefined') return null;
     const data = localStorage.getItem(`hf_circuit_backend_${deviceId}`);
-    return data ? JSON.parse(data) : null;
+    return data ? (JSON.parse(data) as CircuitLayoutDto) : null;
   }
   try {
-    return await apiFetch(`/api/circuit/${deviceId}`);
-  } catch (e) {
+    return await apiFetch<CircuitLayoutDto>(`/api/circuit/${encodeURIComponent(deviceId)}`);
+  } catch {
     return null;
   }
 }
 
-export async function saveCircuitLayout(deviceId: string, componentsJson: string, wiresJson: string) {
-  const useMock = getUseMock();
-  const payload = { deviceId, componentsJson, wiresJson, updatedAt: new Date().toISOString() };
-  if (useMock) {
-    localStorage.setItem(`hf_circuit_backend_${deviceId}`, JSON.stringify(payload));
+export async function saveCircuitLayout(
+  deviceId: string,
+  componentsJson: string,
+  wiresJson: string
+): Promise<CircuitLayoutDto> {
+  const payload: CircuitLayoutDto = {
+    deviceId,
+    componentsJson,
+    wiresJson,
+    updatedAt: new Date().toISOString(),
+  };
+  if (getUseMock()) {
+    if (typeof window !== 'undefined') {
+      localStorage.setItem(`hf_circuit_backend_${deviceId}`, JSON.stringify(payload));
+    }
     return payload;
   }
-  return await apiFetch(`/api/circuit/${deviceId}`, {
+  return apiFetch<CircuitLayoutDto>(`/api/circuit/${encodeURIComponent(deviceId)}`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });
 }
+
+// ==========================================
+// GROWTH OBSERVATIONS
+// ==========================================
 
 const defaultGrowthObservations: GrowthObservation[] = [
   {
@@ -497,77 +737,237 @@ const defaultGrowthObservations: GrowthObservation[] = [
 ];
 
 export async function getGrowthObservations(): Promise<GrowthObservation[]> {
-  try {
-    const data = await apiFetch<GrowthObservation[]>('/api/growth');
-    setStoredItem('hydroflow_growth_logs', data);
-    return data;
-  } catch (e) {
-    console.warn('Backend unavailable for growth observations, using local cache:', e);
+  if (getUseMock()) {
     return getStoredItem<GrowthObservation[]>('hydroflow_growth_logs', defaultGrowthObservations);
   }
+  const data = await apiFetch<GrowthObservation[]>('/api/growth');
+  setStoredItem('hydroflow_growth_logs', data);
+  return data;
 }
 
-export async function addGrowthObservation(obs: Omit<GrowthObservation, 'id' | 'createdAt'>): Promise<GrowthObservation> {
-  try {
-    const created = await apiFetch<GrowthObservation>('/api/growth', {
-      method: 'POST',
-      body: JSON.stringify(obs),
-    });
-    const current = getStoredItem<GrowthObservation[]>('hydroflow_growth_logs', []);
-    setStoredItem('hydroflow_growth_logs', [created, ...current]);
-    return created;
-  } catch (e) {
-    console.warn('Backend unavailable, saving growth observation to local cache:', e);
-    const current = getStoredItem<GrowthObservation[]>('hydroflow_growth_logs', defaultGrowthObservations);
+export async function addGrowthObservation(
+  obs: Omit<GrowthObservation, 'id' | 'createdAt'>
+): Promise<GrowthObservation> {
+  if (getUseMock()) {
+    const current = getStoredItem<GrowthObservation[]>(
+      'hydroflow_growth_logs',
+      defaultGrowthObservations
+    );
     const created: GrowthObservation = {
       ...obs,
-      id: `obs-${Math.random().toString(36).substring(2, 9)}`,
+      id: `obs-${Math.random().toString(36).slice(2, 11)}`,
       createdAt: new Date().toISOString(),
     };
-    const updated = [created, ...current];
-    setStoredItem('hydroflow_growth_logs', updated);
+    setStoredItem('hydroflow_growth_logs', [created, ...current]);
     return created;
   }
+
+  const created = await apiFetch<GrowthObservation>('/api/growth', {
+    method: 'POST',
+    body: JSON.stringify(obs),
+  });
+  const current = getStoredItem<GrowthObservation[]>('hydroflow_growth_logs', []);
+  setStoredItem('hydroflow_growth_logs', [created, ...current]);
+  return created;
 }
 
 export async function deleteGrowthObservation(id: string): Promise<void> {
-  try {
-    const url = `${getBaseUrl()}/api/growth/${id}`;
-    await fetch(url, { method: 'DELETE' });
-  } catch (e) {
-    console.warn('Backend unavailable when deleting growth observation:', e);
+  const current = getStoredItem<GrowthObservation[]>(
+    'hydroflow_growth_logs',
+    defaultGrowthObservations
+  );
+  setStoredItem(
+    'hydroflow_growth_logs',
+    current.filter((o) => o.id !== id)
+  );
+
+  if (!getUseMock()) {
+    await apiFetch<void>(`/api/growth/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
   }
-  const current = getStoredItem<GrowthObservation[]>('hydroflow_growth_logs', defaultGrowthObservations);
-  const updated = current.filter(o => o.id !== id);
-  setStoredItem('hydroflow_growth_logs', updated);
 }
 
-// Unified api object representing the default and named api helper
+// ==========================================
+// HARDWARE SIMULATOR API
+// ==========================================
+
+export async function getSimulatorNodes(): Promise<SimulatedNodeState[]> {
+  if (getUseMock()) {
+    return [];
+  }
+  return apiFetch<SimulatedNodeState[]>('/api/simulator/nodes');
+}
+
+export async function createSimulatorNode(payload: {
+  deviceId?: string;
+  name: string;
+  system?: string;
+  sensorIntervalMs?: number;
+  closedLoopPhysics?: boolean;
+}): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>('/api/simulator/nodes', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function startSimulatorNode(deviceId: string): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}/start`,
+    { method: 'POST' }
+  );
+}
+
+export async function stopSimulatorNode(deviceId: string): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}/stop`,
+    { method: 'POST' }
+  );
+}
+
+export async function triggerSimulatorSample(deviceId: string): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}/sample`,
+    { method: 'POST' }
+  );
+}
+
+export async function updateSimulatorPins(
+  deviceId: string,
+  patch: SimulatorPinPatch
+): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}/pins`,
+    {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }
+  );
+}
+
+export async function deleteSimulatorNode(deviceId: string): Promise<void> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  await apiFetch<void>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}`,
+    { method: 'DELETE' }
+  );
+}
+
+export async function applySimulatorPreset(
+  deviceId: string,
+  preset: string
+): Promise<SimulatedNodeState> {
+  if (getUseMock()) {
+    throw new Error('Hardware Simulator requires Live Backend API Mode.');
+  }
+  return apiFetch<SimulatedNodeState>(
+    `/api/simulator/nodes/${encodeURIComponent(deviceId)}/preset`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ preset }),
+    }
+  );
+}
+
+export async function getSimulatorLogs(deviceId?: string): Promise<SimulatorSerialLog[]> {
+  if (getUseMock()) {
+    return [];
+  }
+  const query = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+  return apiFetch<SimulatorSerialLog[]>(`/api/simulator/logs${query}`);
+}
+
+export async function clearSimulatorLogs(deviceId?: string): Promise<void> {
+  if (getUseMock()) {
+    return;
+  }
+  const query = deviceId ? `?deviceId=${encodeURIComponent(deviceId)}` : '';
+  await apiFetch<void>(`/api/simulator/logs${query}`, { method: 'DELETE' });
+}
+
 export const api = {
+  normalizeBaseUrl,
+  normalizeDevice,
+  getUseMock,
+  getBaseUrl,
   getDevices,
   getDeviceById,
+  updateDevice,
+  deleteDevice,
   getLatestReading,
   getSensorHistory,
   queueCommand,
+  getCommands,
+  fetchCommandsQueue,
+  getActiveCommandsQueue,
+  clearActiveCommandsQueue,
+  fetchAlerts,
   getAlerts,
   dismissAlert,
   clearResolvedAlerts,
+  fetchSchedules,
   getSchedules,
   toggleSchedule,
   addSchedule,
+  deleteSchedule,
+  fetchSettings,
   getSettings,
   updateSettings,
   getSystemStats,
-  getCommands,
   generateCsvExport,
-  getActiveCommandsQueue,
-  clearActiveCommandsQueue,
   getCircuitLayout,
   saveCircuitLayout,
   getGrowthObservations,
   addGrowthObservation,
-  deleteGrowthObservation
+  deleteGrowthObservation,
+  getSimulatorNodes,
+  createSimulatorNode,
+  startSimulatorNode,
+  stopSimulatorNode,
+  triggerSimulatorSample,
+  updateSimulatorPins,
+  deleteSimulatorNode,
+  applySimulatorPreset,
+  getSimulatorLogs,
+  clearSimulatorLogs,
 };
 
-// Re-export type definitions for import simplicity
-export type { Device, SensorReading, DeviceCommand, HydroSystem, AlertLog, AutomationSchedule, SystemStats, SystemSettings, GrowthObservation };
+export type {
+  Alert,
+  AlertLog,
+  AutomationSchedule,
+  CircuitLayoutDto,
+  Device,
+  DeviceCommand,
+  DeviceStatus,
+  GrowthObservation,
+  HydroSystem,
+  Schedule,
+  SensorData,
+  SensorReading,
+  SimulatedNodeState,
+  SimulatedPinState,
+  SimulatorPinPatch,
+  SimulatorSerialLog,
+  SystemSettings,
+  SystemStats,
+  SystemType,
+};

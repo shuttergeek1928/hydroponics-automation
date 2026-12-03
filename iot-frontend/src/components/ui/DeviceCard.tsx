@@ -141,7 +141,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 <Droplet size={14} className={clsx(pumpState && isOnline && "animate-pulse")} />
               </div>
               <div className="flex flex-col">
-                <span className="text-[11px] font-semibold text-gray-750">Pump</span>
+                <span className="text-[11px] font-semibold text-gray-700">Pump</span>
                 <span className="text-[9px] text-gray-400 leading-none font-medium">
                   {isOnline ? (pumpState ? "ON" : "OFF") : "N/A"}
                 </span>
@@ -179,7 +179,7 @@ export const DeviceCard: React.FC<DeviceCardProps> = ({
                 <Lightbulb size={14} />
               </div>
               <div className="flex flex-col">
-                <span className="text-[11px] font-semibold text-gray-750">LEDs</span>
+                <span className="text-[11px] font-semibold text-gray-700">LEDs</span>
                 <span className="text-[9px] text-gray-400 leading-none font-medium">
                   {isOnline ? (ledState ? "ON" : "OFF") : "N/A"}
                 </span>

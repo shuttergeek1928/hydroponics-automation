@@ -1,10 +1,12 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using IoTBackend.Data;
 using IoTBackend.Models;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
+using IoTBackend.Services;
 
 namespace IoTBackend.Controllers
 {
@@ -13,93 +15,53 @@ namespace IoTBackend.Controllers
     public class SchedulesController : ControllerBase
     {
         private readonly IoTDbContext _context;
+        private readonly IRealtimeBroadcaster _broadcaster;
 
-        public SchedulesController(IoTDbContext context)
+        public SchedulesController(IoTDbContext context, IRealtimeBroadcaster broadcaster)
         {
             _context = context;
+            _broadcaster = broadcaster;
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetSchedules()
+        public async Task<IActionResult> GetSchedules(CancellationToken ct)
         {
-            var schedules = await _context.AutomationSchedules.ToListAsync();
-            
-            // Seed defaults if empty
-            if (!schedules.Any())
-            {
-                var defaults = new List<AutomationSchedule>
-                {
-                    new AutomationSchedule
-                    {
-                        Id = "sch-1",
-                        Name = "NFT Water Pump Cycle",
-                        Description = "Runs peristaltic pump for nutrient recirculation",
-                        Type = "watering",
-                        TimeStart = "08:00",
-                        Duration = 15,
-                        Active = true,
-                        TargetDevice = "ESP32_001"
-                    },
-                    new AutomationSchedule
-                    {
-                        Id = "sch-2",
-                        Name = "Daylight LED Cycle",
-                        Description = "Maintains 16-hour lighting cycle for photosynthesis",
-                        Type = "lighting",
-                        TimeStart = "06:00",
-                        TimeEnd = "22:00",
-                        Active = true,
-                        TargetDevice = "ESP32_001"
-                    },
-                    new AutomationSchedule
-                    {
-                        Id = "sch-3",
-                        Name = "DWC Aeration Timer",
-                        Description = "Keeps oxygen levels optimized in reservoir",
-                        Type = "watering",
-                        TimeStart = "00:00",
-                        Duration = 60,
-                        Active = true,
-                        TargetDevice = "ESP32_002"
-                    },
-                    new AutomationSchedule
-                    {
-                        Id = "sch-4",
-                        Name = "Nutrient Dosing Program",
-                        Description = "Calibrates pH down dosing pumps",
-                        Type = "nutrient",
-                        TimeStart = "07:00",
-                        Duration = 2,
-                        Active = false,
-                        TargetDevice = "ESP32_003"
-                    }
-                };
-
-                _context.AutomationSchedules.AddRange(defaults);
-                await _context.SaveChangesAsync();
-                schedules = defaults;
-            }
+            var schedules = await _context.AutomationSchedules
+                .AsNoTracking()
+                .OrderBy(s => s.TimeStart)
+                .ToListAsync(ct);
 
             return Ok(schedules);
         }
 
         [HttpPost]
-        public async Task<IActionResult> Create([FromBody] AutomationSchedule schedule)
+        public async Task<IActionResult> Create([FromBody] AutomationSchedule schedule, CancellationToken ct)
         {
-            if (string.IsNullOrEmpty(schedule.Id))
+            if (string.IsNullOrWhiteSpace(schedule.Name) || string.IsNullOrWhiteSpace(schedule.TimeStart))
             {
-                schedule.Id = $"sch-{System.Guid.NewGuid().ToString().Substring(0, 8)}";
+                return BadRequest(new { message = "Name and TimeStart are required." });
             }
-            
+
+            if (string.IsNullOrWhiteSpace(schedule.Id))
+            {
+                schedule.Id = $"sch-{Guid.NewGuid():N}"[..12];
+            }
+
             _context.AutomationSchedules.Add(schedule);
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
+            await BroadcastAllSchedulesAsync(ct);
             return Ok(schedule);
         }
 
         [HttpPut("{id}")]
-        public async Task<IActionResult> Update(string id, [FromBody] AutomationSchedule schedule)
+        public async Task<IActionResult> Update(string id, [FromBody] AutomationSchedule schedule, CancellationToken ct)
         {
-            var existing = await _context.AutomationSchedules.FindAsync(id);
+            if (string.IsNullOrWhiteSpace(schedule.Name) || string.IsNullOrWhiteSpace(schedule.TimeStart))
+            {
+                return BadRequest(new { message = "Name and TimeStart are required." });
+            }
+
+            var existing = await _context.AutomationSchedules.FindAsync(new object[] { id }, ct);
             if (existing == null) return NotFound();
 
             existing.Name = schedule.Name;
@@ -111,8 +73,31 @@ namespace IoTBackend.Controllers
             existing.Active = schedule.Active;
             existing.TargetDevice = schedule.TargetDevice;
 
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
+            await BroadcastAllSchedulesAsync(ct);
             return Ok(existing);
+        }
+
+        [HttpDelete("{id}")]
+        public async Task<IActionResult> Delete(string id, CancellationToken ct)
+        {
+            var existing = await _context.AutomationSchedules.FindAsync(new object[] { id }, ct);
+            if (existing == null) return NotFound();
+
+            _context.AutomationSchedules.Remove(existing);
+            await _context.SaveChangesAsync(ct);
+            await BroadcastAllSchedulesAsync(ct);
+            return NoContent();
+        }
+
+        private async Task BroadcastAllSchedulesAsync(CancellationToken ct)
+        {
+            var all = await _context.AutomationSchedules
+                .AsNoTracking()
+                .OrderBy(s => s.TimeStart)
+                .ToListAsync(ct);
+
+            await _broadcaster.BroadcastSchedulesUpdatedAsync(all, ct);
         }
     }
 }

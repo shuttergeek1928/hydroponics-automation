@@ -1,6 +1,6 @@
 "use client";
 
-import React from "react";
+import React, { useMemo } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { motion } from "framer-motion";
@@ -16,12 +16,13 @@ import {
   ChevronLeft,
   ChevronRight,
   Sprout,
-  User,
-  Activity,
-  LogOut,
-  Zap
+  Zap,
+  Radio,
+  Leaf,
 } from "lucide-react";
 import clsx from "clsx";
+import { useRealtime, ConnectionStatus } from "@/lib/realtime";
+import { isSensorEnabled } from "@/lib/utils";
 
 interface SidebarProps {
   isCollapsed: boolean;
@@ -34,14 +35,52 @@ const navItems = [
   { label: "Dashboard", href: "/", icon: LayoutDashboard },
   { label: "Devices", href: "/devices", icon: Cpu },
   { label: "Circuit Diagram", href: "/circuit", icon: Zap },
+  { label: "Hardware Simulator", href: "/simulator", icon: Radio },
   { label: "Sensors", href: "/sensors", icon: Gauge },
   { label: "Controls", href: "/controls", icon: Sliders },
-  { label: "Alerts", href: "/alerts", icon: Bell, badge: 3 },
+  { label: "Alerts", href: "/alerts", icon: Bell },
   { label: "Analytics", href: "/analytics", icon: LineChart },
   { label: "Plant Growth Tracker", href: "/growth", icon: Sprout },
+  { label: "Crop & CEA Recipes", href: "/recipes", icon: Leaf },
   { label: "Schedules", href: "/schedules", icon: Calendar },
   { label: "Settings", href: "/settings", icon: Settings },
 ];
+
+const STATUS_META: Record<
+  ConnectionStatus,
+  { label: string; dotClass: string; pingClass: string; textClass: string }
+> = {
+  connected: {
+    label: "SignalR Live",
+    dotClass: "bg-accent",
+    pingClass: "bg-accent",
+    textClass: "text-accent",
+  },
+  connecting: {
+    label: "Connecting...",
+    dotClass: "bg-warning",
+    pingClass: "bg-warning",
+    textClass: "text-warning",
+  },
+  reconnecting: {
+    label: "Reconnecting...",
+    dotClass: "bg-warning",
+    pingClass: "bg-warning",
+    textClass: "text-warning",
+  },
+  disconnected: {
+    label: "Backend Offline",
+    dotClass: "bg-danger",
+    pingClass: "bg-danger",
+    textClass: "text-danger",
+  },
+  mock: {
+    label: "Mock Demo",
+    dotClass: "bg-info",
+    pingClass: "bg-info",
+    textClass: "text-info",
+  },
+};
 
 export default function Sidebar({
   isCollapsed,
@@ -50,8 +89,49 @@ export default function Sidebar({
   setIsMobileOpen,
 }: SidebarProps) {
   const pathname = usePathname();
+  const { devices, alerts, connectionStatus } = useRealtime();
 
-  // Find if a path is active
+  const unresolvedAlertsCount = useMemo(
+    () => alerts.filter((a) => !a.resolved).length,
+    [alerts]
+  );
+
+  const { avgTdsLabel, avgPhLabel } = useMemo(() => {
+    const online = devices.filter((d) => d.isOnline && d.sensorReadings?.[0]);
+    const tdsValues: number[] = [];
+    const phValues: number[] = [];
+
+    for (const dev of online) {
+      const latest = dev.sensorReadings[0];
+      const activeStr = dev.activeSensors ?? latest.activeSensors;
+      if (isSensorEnabled(activeStr, "tds") && Number.isFinite(latest.tds)) {
+        tdsValues.push(latest.tds);
+      }
+      if (isSensorEnabled(activeStr, "ph") && Number.isFinite(latest.ph)) {
+        phValues.push(latest.ph);
+      }
+    }
+
+    const tdsAvg =
+      tdsValues.length > 0
+        ? tdsValues.reduce((sum, v) => sum + v, 0) / tdsValues.length
+        : null;
+    const phAvg =
+      phValues.length > 0
+        ? phValues.reduce((sum, v) => sum + v, 0) / phValues.length
+        : null;
+
+    return {
+      avgTdsLabel:
+        tdsAvg !== null
+          ? `${tdsAvg > 0 && tdsAvg < 100 ? tdsAvg.toFixed(1) : Math.round(tdsAvg)} ppm`
+          : "--",
+      avgPhLabel: phAvg !== null ? `${phAvg.toFixed(2)} pH` : "--",
+    };
+  }, [devices]);
+
+  const statusMeta = STATUS_META[connectionStatus];
+
   const isActive = (href: string) => {
     if (href === "/") {
       return pathname === "/";
@@ -127,6 +207,10 @@ export default function Sidebar({
         <nav className="flex-1 space-y-1.5 px-3 py-4 overflow-y-auto">
           {navItems.map((item) => {
             const active = isActive(item.href);
+            const badgeCount =
+              item.href === "/alerts" && unresolvedAlertsCount > 0
+                ? unresolvedAlertsCount
+                : 0;
             return (
               <Link
                 key={item.href}
@@ -157,7 +241,9 @@ export default function Sidebar({
                   <item.icon
                     className={clsx(
                       "h-5 w-5 transition-transform duration-200 group-hover:scale-105",
-                      active ? "text-primary" : "text-text-muted group-hover:text-primary"
+                      active
+                        ? "text-primary"
+                        : "text-text-muted group-hover:text-primary"
                     )}
                   />
                 </span>
@@ -173,15 +259,15 @@ export default function Sidebar({
                   </motion.span>
                 )}
 
-                {/* Badge alert count */}
-                {item.badge && (
+                {/* Live unresolved alert badge */}
+                {badgeCount > 0 && (
                   <span
                     className={clsx(
                       "relative z-10 ml-auto flex h-5 min-w-5 items-center justify-center rounded-full bg-danger px-1 text-[10px] font-bold text-white",
                       isCollapsed && "absolute -top-1.5 -right-1"
                     )}
                   >
-                    {item.badge}
+                    {badgeCount}
                   </span>
                 )}
 
@@ -201,40 +287,72 @@ export default function Sidebar({
           {isCollapsed ? (
             <div className="flex justify-center py-2 group relative">
               <span className="relative flex h-3.5 w-3.5">
-                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75"></span>
-                <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-accent"></span>
+                {connectionStatus !== "disconnected" && (
+                  <span
+                    className={clsx(
+                      "animate-ping absolute inline-flex h-full w-full rounded-full opacity-75",
+                      statusMeta.pingClass
+                    )}
+                  />
+                )}
+                <span
+                  className={clsx(
+                    "relative inline-flex rounded-full h-3.5 w-3.5",
+                    statusMeta.dotClass
+                  )}
+                />
               </span>
               <div className="pointer-events-none absolute left-16 z-50 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs text-white opacity-0 shadow-md transition-opacity duration-200 group-hover:opacity-100 whitespace-nowrap">
-                <div className="font-semibold text-accent">SYSTEM NOMINAL</div>
-                <div className="text-[10px] text-slate-300">EC: 1.8 | pH: 6.2</div>
+                <div className={clsx("font-semibold", statusMeta.textClass)}>
+                  {statusMeta.label}
+                </div>
+                <div className="text-[10px] text-slate-300">
+                  TDS: {avgTdsLabel} | pH: {avgPhLabel}
+                </div>
               </div>
             </div>
           ) : (
             <div className="glassmorphism-card rounded-xl p-3 border border-border/80">
               <div className="flex items-center gap-2">
                 <span className="relative flex h-2.5 w-2.5">
-                  <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-accent opacity-75"></span>
-                  <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-accent"></span>
+                  {connectionStatus !== "disconnected" && (
+                    <span
+                      className={clsx(
+                        "animate-ping absolute inline-flex h-full w-full rounded-full opacity-75",
+                        statusMeta.pingClass
+                      )}
+                    />
+                  )}
+                  <span
+                    className={clsx(
+                      "relative inline-flex rounded-full h-2.5 w-2.5",
+                      statusMeta.dotClass
+                    )}
+                  />
                 </span>
                 <span className="text-xs font-semibold text-text uppercase tracking-wider">
-                  System Nominal
+                  {statusMeta.label}
                 </span>
               </div>
               <div className="mt-2 grid grid-cols-2 gap-1 text-[11px] font-mono text-text-muted">
                 <div className="flex flex-col">
-                  <span>EC Level</span>
-                  <span className="font-semibold text-primary">1.8 mS</span>
+                  <span>Avg TDS</span>
+                  <span className="font-semibold text-primary">
+                    {avgTdsLabel}
+                  </span>
                 </div>
                 <div className="flex flex-col">
-                  <span>pH Level</span>
-                  <span className="font-semibold text-primary">6.2 pH</span>
+                  <span>Avg pH</span>
+                  <span className="font-semibold text-primary">
+                    {avgPhLabel}
+                  </span>
                 </div>
               </div>
             </div>
           )}
         </div>
 
-        {/* User Status Profile */}
+        {/* Operator Profile */}
         <div className="border-t border-border p-3">
           <div
             className={clsx(
@@ -243,33 +361,21 @@ export default function Sidebar({
             )}
           >
             <div className="flex items-center gap-3 overflow-hidden">
-              {/* User Avatar */}
               <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-tr from-primary to-accent font-semibold text-white text-sm shadow-inner">
-                AG
+                HF
               </div>
 
-              {/* User Identity */}
               {!isCollapsed && (
                 <div className="flex flex-col min-w-0">
                   <span className="truncate text-sm font-semibold text-text">
-                    Dr. Alana Green
+                    HydroFlow Operator
                   </span>
                   <span className="truncate text-[10px] text-text-muted">
-                    Master Grower
+                    Automation Console
                   </span>
                 </div>
               )}
             </div>
-
-            {/* Logout/Actions button */}
-            {!isCollapsed && (
-              <button
-                className="h-8 w-8 flex items-center justify-center rounded-lg text-text-muted hover:bg-rose-50 hover:text-danger transition-colors duration-150"
-                aria-label="Logout"
-              >
-                <LogOut className="h-4 w-4" />
-              </button>
-            )}
           </div>
         </div>
       </motion.aside>

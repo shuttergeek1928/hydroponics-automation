@@ -12,6 +12,7 @@ interface WireCanvasProps {
   drawingWire: { fromTerminalId: string; currentMousePos: Point } | null;
   activeWireColor: WireColor;
   isSimulating: boolean;
+  activeWireIds?: Set<string>;
   onSelectWire: (wireId: string | null) => void;
   onDeleteWire: (wireId: string) => void;
   onChangeWireColor: (color: WireColor) => void;
@@ -59,6 +60,7 @@ export default function WireCanvas({
   drawingWire,
   activeWireColor,
   isSimulating,
+  activeWireIds,
   onSelectWire,
   onDeleteWire,
   onChangeWireColor,
@@ -106,8 +108,8 @@ export default function WireCanvas({
               <circle cx={from.x} cy={from.y} r="4" fill={strokeHex} stroke="#0f172a" strokeWidth="1.5" />
               <circle cx={to.x} cy={to.y} r="4" fill={strokeHex} stroke="#0f172a" strokeWidth="1.5" />
 
-              {/* Simulation Mode Data Pulse Animation */}
-              {isSimulating && (
+              {/* Simulation Mode Data Pulse Animation (active/powered nets only) */}
+              {isSimulating && (!activeWireIds || activeWireIds.has(wire.id)) && (
                 <motion.circle
                   r="3.5"
                   fill="#ffffff"

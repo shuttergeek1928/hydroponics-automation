@@ -1,35 +1,46 @@
 /*
- * 🌱 HydroFlow — ESP32/ESP8266 Microcontroller Firmware
+ * 🌱 HydroFlow — ESP32 Microcontroller Firmware (v2.0.0)
  *
- * Target Hardware: ESP32 (Wrover Kit / DevKitC) or ESP8266
+ * Target Hardware: ESP32 (Wrover Kit / DevKitC)
  * Framework: Arduino C++
  *
  * Features:
- *  - Non-blocking execution using millis() timers (no blocking delay()).
- *  - Automatic Wi-Fi connection monitoring & background reconnection.
- *  - Form-urlencoded POST to `/api/sensor-data` (sends pH, TDS, water temp,
- *    water level, dissolved oxygen, ambient temp, humidity, and relay states).
- *  - High-frequency GET polling to `/api/commands?device_id=...` every 5
- * seconds.
+ *  - Non-blocking execution using millis() timers (no blocking delay() in loop).
+ *  - Persistent WiFiClient + HTTP keep-alive (1.5s fail-fast timeouts, TCP_NODELAY).
+ *  - Automatic Wi-Fi monitoring & non-blocking WiFi.reconnect().
+ *  - Stack-allocated form-urlencoded POST to `/api/sensor-data` with inline
+ *    command parsing, active sensor flags, and immediate state-change sync.
+ *  - Staggered mid-cycle GET polling to `/api/commands?device_id=...` to avoid
+ *    timer collisions with 2s telemetry uploads.
  *  - Non-blocking peristaltic pump execution for `pump_duration` commands
- *    (preventing ESP32 freezes during watering).
- *  - Hardware confirmation POST back to `/api/command-confirmation` on
- * success/failure.
+ *    and safe `gpio_write` support for whitelisted output pins.
+ *  - Hardware confirmation POST back to `/api/command-confirmation`.
  */
 
 #include <ArduinoJson.h> // Install via Library Manager (Benoit Blanchon v6+)
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <ctype.h>
+#include <math.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
+#define FIRMWARE_VERSION "2.0.0"
 
 // ==========================================
 // NETWORK & CONFIGURATION CONSTANTS
 // ==========================================
-const char *ssid = "Airtel_HEATHROW";
-const char *password = "Airtel@123";
+const char *ssid = "YOUR_WIFI_SSID";
+const char *password = "YOUR_WIFI_PASSWORD";
 const char *serverURL =
-    "http://192.168.200.194:5119/api";  // Replace with your backend host LAN IP!
-const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
+    "http://192.168.200.194:5119/api"; // Replace with your backend host LAN IP!
+const char *deviceId = "ESP32_001";    // NFT, DWC, Drip, or Aeroponics System Node
+
+const uint16_t HTTP_TIMEOUT = 1500; // Fail-fast HTTP connect & read timeout (ms)
+
+// Persistent TCP client for HTTP keep-alive reuse (avoids handshake lag)
+WiFiClient netClient;
 
 // ==========================================
 // CONNECTED SENSOR FLAGS (set true when physically wired)
@@ -41,6 +52,7 @@ const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
 #define ENABLE_DO_SENSOR false
 #define ENABLE_AMBIENT_TEMP_SENSOR false
 #define ENABLE_HUMIDITY_SENSOR false
+#define ENABLE_MOISTURE_SENSOR false
 
 // ==========================================
 // GPIO PIN CONFIGURATION
@@ -51,19 +63,25 @@ const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
 // Analog Sensor Channels (ADC1 pins only — ADC2 conflicts with Wi-Fi on ESP32)
 #define PIN_PH_PROBE 36    // GPIO 36 (A0 / ADC1_CH0) - Analog pH Probe
 #define PIN_TDS_PROBE 32   // GPIO 32 (A4 / ADC1_CH4) - Gravity Analog TDS Sensor
+#define PIN_MOISTURE 33    // GPIO 33 (ADC1_CH5) - Root Zone Moisture Probe
 #define PIN_WATER_LEVEL 34 // GPIO 34 (A6 / ADC1_CH6) - Water Level Sensor
 #define PIN_DO_PROBE 35    // GPIO 35 (A7 / ADC1_CH7) - Dissolved Oxygen Probe
+
+// Whitelisted safe output GPIOs for remote `gpio_write` commands
+const int SAFE_OUTPUT_GPIOS[] = {2, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27};
+const size_t SAFE_OUTPUT_GPIO_COUNT =
+    sizeof(SAFE_OUTPUT_GPIOS) / sizeof(SAFE_OUTPUT_GPIOS[0]);
 
 // Placeholder parameters for calibration
 const float ADC_VOLTAGE_REF = 3.3;
 const int ADC_RESOLUTION = 4095;
 
 // DFRobot Gravity Analog TDS Sensor settings
-const int TDS_SAMPLE_COUNT = 30;               // Samples for median filter
-const unsigned long TDS_SAMPLE_INTERVAL = 40;  // Sampling period (ms)
-const float TDS_FACTOR = 0.5;                  // Standard EC-to-TDS factor
-const float TDS_K_VALUE = 1.0;                 // Calibration factor (adjust with buffer solution)
-const float TDS_DEFAULT_TEMP_C = 25.0;         // Reference temp when water temp sensor is disabled
+const int TDS_SAMPLE_COUNT = 30;              // Samples for median filter
+const unsigned long TDS_SAMPLE_INTERVAL = 40; // Sampling period (ms)
+const float TDS_FACTOR = 0.5;                 // Standard EC-to-TDS factor
+const float TDS_K_VALUE = 1.0;                // Calibration factor (adjust with buffer solution)
+const float TDS_DEFAULT_TEMP_C = 25.0;        // Reference temp when water temp sensor is disabled
 
 int tdsSampleBuffer[TDS_SAMPLE_COUNT];
 int tdsSampleIndex = 0;
@@ -77,7 +95,8 @@ unsigned long lastSensorTime = 0;
 unsigned long sensorInterval = 2000; // Telemetry uploaded every 2 seconds
 
 unsigned long lastCommandTime = 0;
-const unsigned long commandInterval = 5000; // Poll commands every 5 seconds
+const unsigned long commandInterval = 5000; // Poll commands every 5 seconds when sensorInterval > 2500ms
+bool midCycleCommandChecked = false;
 
 // Pump Duration state variables (non-blocking pump running)
 bool isPumpActive = false;
@@ -87,6 +106,34 @@ unsigned long pumpDurationMs = 0;
 // Device state variables
 bool currentLedState = false;
 bool currentPumpState = false;
+bool telemetryDirty = false; // Triggers immediate telemetry upload on actuator state changes
+char activeSensors[128] = "";
+
+// ==========================================
+// FORWARD DECLARATIONS & HELPERS
+// ==========================================
+void buildActiveSensorsList();
+void urlEncode(const char *src, char *dst, size_t dstSize);
+bool beginHttpClient(HTTPClient &http, const char *url);
+bool isSafeOutputGpio(int pin);
+bool parseStrictInt(const char *str, int &outVal);
+void uploadSensorData();
+void fetchPendingCommands();
+void parseAndExecuteCommands(const String &jsonPayload);
+void executeCommand(int cmdId, const char *type, const char *value);
+void confirmCommandToServer(int cmdId, const char *status, const char *responseMsg);
+float readPhSensor();
+void sampleTdsSensor();
+float getMedianNum(const int bArray[], int iFilterLen);
+float readTdsSensor(float waterTempC);
+float readWaterTempSensor();
+float readWaterLevelSensor();
+float readDissolvedOxygenSensor();
+float readAmbientTempSensor();
+float readHumiditySensor();
+float readMoistureSensor();
+void connectWiFi();
+void checkWiFiConnection();
 
 // ==========================================
 // SETUP FUNCTION
@@ -95,29 +142,43 @@ void setup() {
   Serial.begin(115200);
   delay(1000);
   Serial.println("\n========================================");
-  Serial.println("🌱 HydroFlow Node Booting up...");
+  Serial.printf("🌱 HydroFlow Node Booting up (v%s)...\n", FIRMWARE_VERSION);
   Serial.printf("Device Node ID: %s\n", deviceId);
   Serial.println("========================================");
 
-  // Initialize digital outputs
+  buildActiveSensorsList();
+  Serial.printf("Active Sensors: %s\n",
+                activeSensors[0] != '\0' ? activeSensors : "none");
+
+  // Initialize digital outputs in safe OFF state
   pinMode(STATUS_LED_PIN, OUTPUT);
   pinMode(PUMP_RELAY_PIN, OUTPUT);
   digitalWrite(STATUS_LED_PIN, LOW);
   digitalWrite(PUMP_RELAY_PIN,
                LOW); // Assumes active-HIGH relay. Change if active-LOW.
 
-  // Configure only enabled Analog inputs
-  if (ENABLE_PH_SENSOR)
+  // Configure only enabled Analog inputs with 11dB attenuation (0-2.6V/3.1V linear range)
+  if (ENABLE_PH_SENSOR) {
     pinMode(PIN_PH_PROBE, INPUT);
+    analogSetPinAttenuation(PIN_PH_PROBE, ADC_11db);
+  }
   if (ENABLE_TDS_SENSOR) {
     pinMode(PIN_TDS_PROBE, INPUT);
     // Set 11dB attenuation on TDS pin to cover Gravity TDS 0-2.3V output range
     analogSetPinAttenuation(PIN_TDS_PROBE, ADC_11db);
   }
-  if (ENABLE_WATER_LEVEL_SENSOR)
+  if (ENABLE_WATER_LEVEL_SENSOR) {
     pinMode(PIN_WATER_LEVEL, INPUT);
-  if (ENABLE_DO_SENSOR)
+    analogSetPinAttenuation(PIN_WATER_LEVEL, ADC_11db);
+  }
+  if (ENABLE_DO_SENSOR) {
     pinMode(PIN_DO_PROBE, INPUT);
+    analogSetPinAttenuation(PIN_DO_PROBE, ADC_11db);
+  }
+  if (ENABLE_MOISTURE_SENSOR) {
+    pinMode(PIN_MOISTURE, INPUT);
+    analogSetPinAttenuation(PIN_MOISTURE, ADC_11db);
+  }
 
   // Connect to Wi-Fi
   connectWiFi();
@@ -139,29 +200,135 @@ void loop() {
     sampleTdsSensor();
   }
 
-  // 1. Non-blocking telemetry post loop
-  if (currentMillis - lastSensorTime >= sensorInterval) {
-    lastSensorTime = currentMillis;
+  // 1. Non-blocking telemetry post loop (or immediate sync on actuator change)
+  bool telemetryTriggered = false;
+  if (telemetryDirty || (currentMillis - lastSensorTime >= sensorInterval)) {
+    telemetryDirty = false;
+    midCycleCommandChecked = false;
     uploadSensorData();
+    lastSensorTime = millis();
+    telemetryTriggered = true;
   }
 
-  // 2. Non-blocking command fetch loop
-  if (currentMillis - lastCommandTime >= commandInterval) {
-    lastCommandTime = currentMillis;
-    fetchPendingCommands();
+  // 2. Non-blocking command fetch loop (avoid colliding on the same loop tick as telemetry)
+  if (!telemetryTriggered) {
+    if (sensorInterval <= 2500) {
+      // uploadSensorData() already receives inline commands every <= 2.5s;
+      // stagger GET polling mid-cycle (1000ms after upload) to avoid collisions.
+      unsigned long staggerDelay =
+          (sensorInterval <= 1500) ? (sensorInterval / 2) : 1000;
+      if (!midCycleCommandChecked &&
+          (currentMillis - lastSensorTime >= staggerDelay)) {
+        midCycleCommandChecked = true;
+        lastCommandTime = currentMillis;
+        fetchPendingCommands();
+      }
+    } else if (currentMillis - lastCommandTime >= commandInterval) {
+      lastCommandTime = currentMillis;
+      fetchPendingCommands();
+    }
   }
 
   // 3. Non-blocking peristaltic pump timer execution
   if (isPumpActive) {
     if (currentMillis - pumpStartTime >= pumpDurationMs) {
-      // Duration reached! Shut down the pump relay
+      // Duration reached! Shut down the pump relay and sync state immediately
       isPumpActive = false;
       currentPumpState = false;
       digitalWrite(PUMP_RELAY_PIN, LOW);
+      telemetryDirty = true;
       Serial.println(
           "[PUMP] Non-blocking duration cycle completed. Relay turned OFF.");
     }
   }
+}
+
+// ==========================================
+// UTILITY HELPERS
+// ==========================================
+void buildActiveSensorsList() {
+  activeSensors[0] = '\0';
+  const char *names[8];
+  int count = 0;
+
+  if (ENABLE_PH_SENSOR)
+    names[count++] = "ph";
+  if (ENABLE_TDS_SENSOR)
+    names[count++] = "tds";
+  if (ENABLE_WATER_TEMP_SENSOR)
+    names[count++] = "temperature";
+  if (ENABLE_WATER_LEVEL_SENSOR)
+    names[count++] = "waterLevel";
+  if (ENABLE_DO_SENSOR)
+    names[count++] = "dissolvedOxygen";
+  if (ENABLE_AMBIENT_TEMP_SENSOR)
+    names[count++] = "ambientTemp";
+  if (ENABLE_HUMIDITY_SENSOR)
+    names[count++] = "humidity";
+  if (ENABLE_MOISTURE_SENSOR)
+    names[count++] = "moisture";
+
+  size_t offset = 0;
+  for (int i = 0; i < count; i++) {
+    int written = snprintf(activeSensors + offset, sizeof(activeSensors) - offset,
+                           "%s%s", (i > 0) ? "," : "", names[i]);
+    if (written < 0 || (size_t)written >= sizeof(activeSensors) - offset) {
+      break;
+    }
+    offset += (size_t)written;
+  }
+}
+
+void urlEncode(const char *src, char *dst, size_t dstSize) {
+  if (dstSize == 0)
+    return;
+  static const char hex[] = "0123456789ABCDEF";
+  size_t i = 0;
+  while (*src && i + 1 < dstSize) {
+    unsigned char c = (unsigned char)*src++;
+    if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+      dst[i++] = (char)c;
+    } else if (c == ' ') {
+      dst[i++] = '+';
+    } else {
+      if (i + 3 >= dstSize)
+        break;
+      dst[i++] = '%';
+      dst[i++] = hex[(c >> 4) & 0x0F];
+      dst[i++] = hex[c & 0x0F];
+    }
+  }
+  dst[i] = '\0';
+}
+
+bool beginHttpClient(HTTPClient &http, const char *url) {
+  if (!http.begin(netClient, url)) {
+    return false;
+  }
+  http.setReuse(true);
+  http.setConnectTimeout(HTTP_TIMEOUT);
+  http.setTimeout(HTTP_TIMEOUT);
+  return true;
+}
+
+bool isSafeOutputGpio(int pin) {
+  for (size_t i = 0; i < SAFE_OUTPUT_GPIO_COUNT; i++) {
+    if (SAFE_OUTPUT_GPIOS[i] == pin) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool parseStrictInt(const char *str, int &outVal) {
+  if (str == nullptr || *str == '\0')
+    return false;
+  char *endPtr = nullptr;
+  long val = strtol(str, &endPtr, 10);
+  if (endPtr == str || *endPtr != '\0')
+    return false;
+  outVal = (int)val;
+  return true;
 }
 
 // ==========================================
@@ -183,6 +350,7 @@ void uploadSensorData() {
   float rawAmbientTemp =
       ENABLE_AMBIENT_TEMP_SENSOR ? readAmbientTempSensor() : 0.0;
   float rawHumidity = ENABLE_HUMIDITY_SENSOR ? readHumiditySensor() : 0.0;
+  float rawMoisture = ENABLE_MOISTURE_SENSOR ? readMoistureSensor() : 0.0;
 
   Serial.println("\n[TELEMETRY] Gathering local readings:");
   Serial.printf(" - pH: %.2f%s\n", rawPh, ENABLE_PH_SENSOR ? "" : " (disabled)");
@@ -197,32 +365,47 @@ void uploadSensorData() {
   Serial.printf(" - Greenhouse Ambient: %.1f °C%s, %.1f %% RH%s\n",
                 rawAmbientTemp, ENABLE_AMBIENT_TEMP_SENSOR ? "" : " (disabled)",
                 rawHumidity, ENABLE_HUMIDITY_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Root Moisture: %.1f %%%s\n", rawMoisture,
+                ENABLE_MOISTURE_SENSOR ? "" : " (disabled)");
+
+  char postUrl[192];
+  snprintf(postUrl, sizeof(postUrl), "%s/sensor-data", serverURL);
 
   HTTPClient http;
-  String postUrl = String(serverURL) + "/sensor-data";
-  http.begin(postUrl);
+  if (!beginHttpClient(http, postUrl)) {
+    Serial.println("[ERROR] Failed to initialize HTTP telemetry client");
+    return;
+  }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
 
-  // Construct URL encoded body matching .NET SensorDataDto binding fields
-  String postBody =
-      "device_id=" + String(deviceId) +
-      "&sensor_value=" + String(rawWaterLevel) + // Moisture placeholder
-      "&temperature=" + String(rawWaterTemp) + "&ph=" + String(rawPh) +
-      "&tds=" + String(rawTds) + "&water_level=" + String(rawWaterLevel) +
-      "&dissolved_oxygen=" + String(rawDO) +
-      "&ambient_temp=" + String(rawAmbientTemp) +
-      "&humidity=" + String(rawHumidity) +
-      "&led_state=" + String(currentLedState ? "on" : "off") +
-      "&pump_state=" + String(currentPumpState ? "on" : "off");
+  // Stack-allocated URL-encoded body (zero String heap fragmentation)
+  char encodedDeviceId[64];
+  urlEncode(deviceId, encodedDeviceId, sizeof(encodedDeviceId));
 
-  int httpCode = http.POST(postBody);
+  char postBody[512];
+  int bodyLen = snprintf(
+      postBody, sizeof(postBody),
+      "device_id=%s&sensor_value=%.2f&temperature=%.2f&ph=%.2f&tds=%.1f"
+      "&water_level=%.2f&dissolved_oxygen=%.2f&ambient_temp=%.2f&humidity=%.2f"
+      "&led_state=%s&pump_state=%s&active_sensors=%s&firmware_version=%s",
+      encodedDeviceId, rawMoisture, rawWaterTemp, rawPh, rawTds,
+      rawWaterLevel, rawDO, rawAmbientTemp, rawHumidity,
+      currentLedState ? "on" : "off", currentPumpState ? "on" : "off",
+      activeSensors, FIRMWARE_VERSION);
+
+  if (bodyLen < 0 || bodyLen >= (int)sizeof(postBody)) {
+    Serial.println("[ERROR] Telemetry payload exceeded postBody buffer");
+    http.end();
+    return;
+  }
+
+  int httpCode = http.POST((uint8_t *)postBody, (size_t)bodyLen);
 
   if (httpCode > 0) {
     String response = http.getString();
     if (httpCode == HTTP_CODE_OK) {
       Serial.printf("[TELEMETRY] Post successful. Status code: %d\n", httpCode);
-      // Backend records data and outputs inline list of pending commands
-      // immediately
+      // Backend records data and outputs inline list of pending commands immediately
       parseAndExecuteCommands(response);
     } else {
       Serial.printf("[ERROR] Telemetry rejected (HTTP %d): %s\n", httpCode,
@@ -242,10 +425,17 @@ void fetchPendingCommands() {
   if (WiFi.status() != WL_CONNECTED)
     return;
 
+  char encodedDeviceId[64];
+  urlEncode(deviceId, encodedDeviceId, sizeof(encodedDeviceId));
+
+  char fetchUrl[224];
+  snprintf(fetchUrl, sizeof(fetchUrl), "%s/commands?device_id=%s", serverURL,
+           encodedDeviceId);
+
   HTTPClient http;
-  String fetchUrl =
-      String(serverURL) + "/commands?device_id=" + String(deviceId);
-  http.begin(fetchUrl);
+  if (!beginHttpClient(http, fetchUrl)) {
+    return;
+  }
 
   int httpCode = http.GET();
 
@@ -260,110 +450,223 @@ void fetchPendingCommands() {
   http.end();
 }
 
-void parseAndExecuteCommands(String jsonPayload) {
+void parseAndExecuteCommands(const String &jsonPayload) {
   if (jsonPayload.length() == 0 || jsonPayload == "[]")
     return;
 
-  DynamicJsonDocument doc(2048);
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+  JsonDocument doc;
+#else
+  StaticJsonDocument<4096> doc;
+#endif
   DeserializationError error = deserializeJson(doc, jsonPayload);
 
   if (error) {
     Serial.printf("[ERROR] JSON Deserialization failed: %s\n", error.c_str());
     return;
   }
+  if (doc.overflowed()) {
+    Serial.println("[ERROR] JSON document overflowed while parsing commands");
+    return;
+  }
 
   JsonArray array = doc.as<JsonArray>();
   for (JsonObject cmd : array) {
-    int cmdId = cmd["id"];
-    String commandType = cmd["commandType"].as<String>();
-    String commandValue = cmd["commandValue"].as<String>();
+    int cmdId = cmd["id"] | 0;
+    const char *commandType = cmd["commandType"] | "";
+    const char *commandValue = cmd["commandValue"] | "";
 
     Serial.printf("[COMMAND] Processing Command ID %d: %s -> %s\n", cmdId,
-                  commandType.c_str(), commandValue.c_str());
+                  commandType, commandValue);
     executeCommand(cmdId, commandType, commandValue);
   }
 }
 
-void executeCommand(int cmdId, String type, String value) {
-  String status = "Executed";
-  String responseMsg = "OK";
+void executeCommand(int cmdId, const char *type, const char *value) {
+  const char *status = "Executed";
+  const char *responseMsg = "OK";
+  char msgBuf[96];
 
-  if (type == "led") {
-    currentLedState = (value.equalsIgnoreCase("on") || value == "1");
-    digitalWrite(STATUS_LED_PIN, currentLedState ? HIGH : LOW);
-    Serial.printf("[RELAY] 💡 Status LED written: %s\n",
-                  currentLedState ? "ON" : "OFF");
-  } else if (type == "pump") {
-    // Direct manual override toggle
-    isPumpActive = false; // Disables any active duration timer
-    currentPumpState = (value.equalsIgnoreCase("on") || value == "1");
-    digitalWrite(PUMP_RELAY_PIN, currentPumpState ? HIGH : LOW);
-    Serial.printf("[RELAY] 💧 Peristaltic Pump written: %s\n",
-                  currentPumpState ? "ON" : "OFF");
-  } else if (type == "pump_duration") {
-    // Safe duration-based run
-    int durationSec = value.toInt();
-    if (durationSec > 0 && durationSec <= 300) { // 5-minute maximum safety cap
+  if (strcmp(type, "led") == 0) {
+    if (strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
+      currentLedState = true;
+    } else if (strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0) {
+      currentLedState = false;
+    } else {
+      status = "Failed";
+      responseMsg = "Invalid LED state (use on/off/1/0)";
+    }
+
+    if (strcmp(status, "Executed") == 0) {
+      digitalWrite(STATUS_LED_PIN, currentLedState ? HIGH : LOW);
+      telemetryDirty = true;
+      Serial.printf("[RELAY] 💡 Status LED written: %s\n",
+                    currentLedState ? "ON" : "OFF");
+    }
+  } else if (strcmp(type, "pump") == 0) {
+    if (strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
+      isPumpActive = false; // Disables any active duration timer
+      currentPumpState = true;
+    } else if (strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0) {
+      isPumpActive = false;
+      currentPumpState = false;
+    } else {
+      status = "Failed";
+      responseMsg = "Invalid pump state (use on/off/1/0)";
+    }
+
+    if (strcmp(status, "Executed") == 0) {
+      digitalWrite(PUMP_RELAY_PIN, currentPumpState ? HIGH : LOW);
+      telemetryDirty = true;
+      Serial.printf("[RELAY] 💧 Peristaltic Pump written: %s\n",
+                    currentPumpState ? "ON" : "OFF");
+    }
+  } else if (strcmp(type, "pump_duration") == 0) {
+    int durationSec = 0;
+    if (parseStrictInt(value, durationSec) && durationSec >= 1 &&
+        durationSec <= 300) { // 5-minute maximum safety cap
       isPumpActive = true;
       currentPumpState = true;
       pumpStartTime = millis();
-      pumpDurationMs = (unsigned long)durationSec * 1000;
+      pumpDurationMs = (unsigned long)durationSec * 1000UL;
 
       digitalWrite(PUMP_RELAY_PIN, HIGH);
+      telemetryDirty = true;
       Serial.printf("[RELAY] 💧 Pump duration trigger. Running for %d seconds "
                     "(non-blocking).\n",
                     durationSec);
-      responseMsg = "Watering started for " + String(durationSec) + "s";
+      snprintf(msgBuf, sizeof(msgBuf), "Watering started for %ds", durationSec);
+      responseMsg = msgBuf;
     } else {
       status = "Failed";
       responseMsg = "Duration out of bounds (1-300 seconds)";
     }
-  } else if (type == "restart") {
+  } else if (strcmp(type, "restart") == 0) {
+    // Safety first: immediately turn OFF pump before confirming & rebooting
+    isPumpActive = false;
+    currentPumpState = false;
+    digitalWrite(PUMP_RELAY_PIN, LOW);
+
     Serial.println(
-        "[SYSTEM] Reboot command received. Restarting in 3 seconds...");
+        "[SYSTEM] Reboot command received. Pump stopped; restarting in 3s...");
     confirmCommandToServer(cmdId, "Executed", "Device rebooting");
     delay(3000);
     ESP.restart();
     return; // Will not reach
-  } else if (type == "sensor_interval") {
-    int newInterval = value.toInt();
-    if (newInterval >= 5 && newInterval <= 3600) {
-      sensorInterval = (unsigned long)newInterval * 1000;
+  } else if (strcmp(type, "sensor_interval") == 0) {
+    int newInterval = 0;
+    if (parseStrictInt(value, newInterval) && newInterval >= 1 &&
+        newInterval <= 3600) {
+      sensorInterval = (unsigned long)newInterval * 1000UL;
       Serial.printf(
           "[SYSTEM] Telemetry upload interval updated to %d seconds.\n",
           newInterval);
       responseMsg = "Telemetry interval updated";
     } else {
       status = "Failed";
-      responseMsg = "Interval out of bounds (5-3600 seconds)";
+      responseMsg = "Interval out of bounds (1-3600 seconds)";
+    }
+  } else if (strcmp(type, "gpio_write") == 0) {
+    const char *colon = strchr(value, ':');
+    if (colon == nullptr || colon == value || *(colon + 1) == '\0') {
+      status = "Failed";
+      responseMsg = "Invalid gpio_write format (expected pin:state)";
+    } else {
+      char pinStr[8];
+      size_t pinLen = (size_t)(colon - value);
+      if (pinLen >= sizeof(pinStr)) {
+        status = "Failed";
+        responseMsg = "Invalid GPIO pin";
+      } else {
+        memcpy(pinStr, value, pinLen);
+        pinStr[pinLen] = '\0';
+        const char *stateStr = colon + 1;
+
+        int pin = -1;
+        bool targetHigh = false;
+        bool validState = false;
+        if (strcmp(stateStr, "1") == 0 || strcasecmp(stateStr, "on") == 0 ||
+            strcasecmp(stateStr, "high") == 0) {
+          targetHigh = true;
+          validState = true;
+        } else if (strcmp(stateStr, "0") == 0 ||
+                   strcasecmp(stateStr, "off") == 0 ||
+                   strcasecmp(stateStr, "low") == 0) {
+          targetHigh = false;
+          validState = true;
+        }
+
+        if (!parseStrictInt(pinStr, pin) || !isSafeOutputGpio(pin)) {
+          status = "Failed";
+          responseMsg = "GPIO pin not in safe output whitelist";
+        } else if (!validState) {
+          status = "Failed";
+          responseMsg = "Invalid GPIO state (use 0 or 1)";
+        } else {
+          pinMode(pin, OUTPUT);
+          digitalWrite(pin, targetHigh ? HIGH : LOW);
+
+          if (pin == STATUS_LED_PIN) {
+            currentLedState = targetHigh;
+            telemetryDirty = true;
+          } else if (pin == PUMP_RELAY_PIN) {
+            isPumpActive = false;
+            currentPumpState = targetHigh;
+            telemetryDirty = true;
+          }
+
+          Serial.printf("[GPIO] Pin %d written: %s\n", pin,
+                        targetHigh ? "HIGH" : "LOW");
+          snprintf(msgBuf, sizeof(msgBuf), "GPIO %d set to %s", pin,
+                   targetHigh ? "HIGH" : "LOW");
+          responseMsg = msgBuf;
+        }
+      }
     }
   } else {
     status = "Failed";
     responseMsg = "Unknown command parameters";
-    Serial.printf("[WARNING] Unknown command commandType: %s\n", type.c_str());
+    Serial.printf("[WARNING] Unknown command commandType: %s\n", type);
   }
 
   // Send execution results back to backend to close control loop
   confirmCommandToServer(cmdId, status, responseMsg);
 }
 
-void confirmCommandToServer(int cmdId, String status, String responseMsg) {
+void confirmCommandToServer(int cmdId, const char *status,
+                            const char *responseMsg) {
   if (WiFi.status() != WL_CONNECTED)
     return;
 
+  char confirmUrl[192];
+  snprintf(confirmUrl, sizeof(confirmUrl), "%s/command-confirmation", serverURL);
+
   HTTPClient http;
-  String confirmUrl = String(serverURL) + "/command-confirmation";
-  http.begin(confirmUrl);
+  if (!beginHttpClient(http, confirmUrl)) {
+    return;
+  }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
 
-  String payload = "device_id=" + String(deviceId) +
-                   "&command_id=" + String(cmdId) + "&status=" + status +
-                   "&response=" + responseMsg;
+  char encodedDeviceId[64];
+  char encodedResp[192];
+  urlEncode(deviceId, encodedDeviceId, sizeof(encodedDeviceId));
+  urlEncode(responseMsg, encodedResp, sizeof(encodedResp));
 
-  int httpCode = http.POST(payload);
+  char postBody[384];
+  int bodyLen = snprintf(postBody, sizeof(postBody),
+                         "device_id=%s&command_id=%d&status=%s&response=%s",
+                         encodedDeviceId, cmdId, status, encodedResp);
+
+  if (bodyLen < 0 || bodyLen >= (int)sizeof(postBody)) {
+    Serial.println("[ERROR] Confirmation payload exceeded buffer");
+    http.end();
+    return;
+  }
+
+  int httpCode = http.POST((uint8_t *)postBody, (size_t)bodyLen);
   if (httpCode > 0) {
     Serial.printf("[CONFIRM] Command %d resolved as %s. Server return: %d\n",
-                  cmdId, status.c_str(), httpCode);
+                  cmdId, status, httpCode);
   } else {
     Serial.printf("[ERROR] Failed to send command confirmation: %s\n",
                   http.errorToString(httpCode).c_str());
@@ -376,20 +679,21 @@ void confirmCommandToServer(int cmdId, String status, String responseMsg) {
 // ==========================================
 float readPhSensor() {
   int rawAdc = analogRead(PIN_PH_PROBE);
-  float voltage = (float)rawAdc * ADC_VOLTAGE_REF / ADC_RESOLUTION;
-  // Standard pH calibration curve placeholder: pH = 3.5 * voltage + offset
-  float ph = 3.5 * voltage + 0.5; // Calibrated around pH 7 (2.0V)
-  if (ph < 0.0)
-    ph = 0.0;
-  if (ph > 14.0)
-    ph = 14.0;
+  float voltage =
+      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_PH_PROBE) / 1000.0f);
+  // Standard pH probe has a negative Nernst slope (~ -59.16 mV/pH), calibrated around pH 7.0 at 1.65V
+  float ph = 7.0f + (1.65f - voltage) * 3.5f;
+  if (ph < 0.0f)
+    ph = 0.0f;
+  if (ph > 14.0f)
+    ph = 14.0f;
   return ph;
 }
 
 void sampleTdsSensor() {
   int rawAdc = analogRead(PIN_TDS_PROBE);
-  // ESP32 ADC1 (11dB) calibration maps raw == 0 to a ~142 mV floor.
-  // Treat raw == 0 (ADC dead zone / dry probe) as 0 mV so dry readings report 0 ppm.
+  // ESP32 ADC1 (11dB) eFuse calibration maps raw == 0 to a ~142 mV floor.
+  // Checking rawAdc == 0 first avoids phantom ppm readings when the probe is dry.
   int mv = (rawAdc == 0) ? 0 : analogReadMilliVolts(PIN_TDS_PROBE);
   tdsSampleBuffer[tdsSampleIndex] = mv;
   tdsSampleIndex = (tdsSampleIndex + 1) % TDS_SAMPLE_COUNT;
@@ -398,7 +702,11 @@ void sampleTdsSensor() {
   }
 }
 
-int getMedianNum(const int bArray[], int iFilterLen) {
+float getMedianNum(const int bArray[], int iFilterLen) {
+  if (iFilterLen <= 0) {
+    return 0.0f;
+  }
+
   int bTab[TDS_SAMPLE_COUNT];
   for (int i = 0; i < iFilterLen; i++) {
     bTab[i] = bArray[i];
@@ -415,9 +723,9 @@ int getMedianNum(const int bArray[], int iFilterLen) {
   }
 
   if ((iFilterLen & 1) > 0) {
-    return bTab[(iFilterLen - 1) / 2];
+    return (float)bTab[(iFilterLen - 1) / 2];
   } else {
-    return (bTab[iFilterLen / 2] + bTab[iFilterLen / 2 - 1]) / 2;
+    return (bTab[iFilterLen / 2] + bTab[iFilterLen / 2 - 1]) / 2.0f;
   }
 }
 
@@ -425,34 +733,39 @@ float readTdsSensor(float waterTempC) {
   float averageVoltage = 0.0;
 
   if (tdsSampleFilled > 0) {
-    int medianMilliVolts = getMedianNum(tdsSampleBuffer, tdsSampleFilled);
-    averageVoltage = medianMilliVolts / 1000.0;
+    float medianMilliVolts = getMedianNum(tdsSampleBuffer, tdsSampleFilled);
+    averageVoltage = medianMilliVolts / 1000.0f;
   } else {
     int rawAdc = analogRead(PIN_TDS_PROBE);
     averageVoltage =
-        (rawAdc == 0) ? 0.0 : (analogReadMilliVolts(PIN_TDS_PROBE) / 1000.0);
+        (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_TDS_PROBE) / 1000.0f);
   }
 
-  if (averageVoltage <= 0.0) {
-    return 0.0;
+  if (averageVoltage <= 0.0f) {
+    return 0.0f;
+  }
+
+  // Guard against uninitialized/faulty temperature readings (e.g. 0.0°C) causing 8x cubic TDS spikes
+  if (waterTempC <= 0.5f || waterTempC > 60.0f) {
+    waterTempC = TDS_DEFAULT_TEMP_C;
   }
 
   // Temperature compensation formula (normalized to 25 °C)
-  float compensationCoefficient = 1.0 + 0.02 * (waterTempC - 25.0);
-  if (compensationCoefficient <= 0.0) {
-    compensationCoefficient = 1.0;
+  float compensationCoefficient = 1.0f + 0.02f * (waterTempC - 25.0f);
+  if (compensationCoefficient <= 0.0f) {
+    compensationCoefficient = 1.0f;
   }
   float compensationVoltage = averageVoltage / compensationCoefficient;
 
   // DFRobot Gravity Analog TDS cubic conversion (EC to TDS in ppm)
   float tds =
-      (133.42 * compensationVoltage * compensationVoltage * compensationVoltage -
-       255.86 * compensationVoltage * compensationVoltage +
-       857.39 * compensationVoltage) *
+      (133.42f * compensationVoltage * compensationVoltage * compensationVoltage -
+       255.86f * compensationVoltage * compensationVoltage +
+       857.39f * compensationVoltage) *
       TDS_FACTOR * TDS_K_VALUE;
 
-  if (tds < 0.0)
-    tds = 0.0;
+  if (tds < 0.0f)
+    tds = 0.0f;
   return tds; // ppm
 }
 
@@ -464,21 +777,24 @@ float readWaterTempSensor() {
 
 float readWaterLevelSensor() {
   int rawAdc = analogRead(PIN_WATER_LEVEL);
-  float levelPercent = ((float)rawAdc / ADC_RESOLUTION) * 100.0;
-  if (levelPercent > 100.0)
-    levelPercent = 100.0;
-  if (levelPercent < 0.0)
-    levelPercent = 0.0;
+  float voltage =
+      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_WATER_LEVEL) / 1000.0f);
+  float levelPercent = (voltage / ADC_VOLTAGE_REF) * 100.0f;
+  if (levelPercent > 100.0f)
+    levelPercent = 100.0f;
+  if (levelPercent < 0.0f)
+    levelPercent = 0.0f;
   return levelPercent; // % full
 }
 
 float readDissolvedOxygenSensor() {
   int rawAdc = analogRead(PIN_DO_PROBE);
-  float voltage = (float)rawAdc * ADC_VOLTAGE_REF / ADC_RESOLUTION;
+  float voltage =
+      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_DO_PROBE) / 1000.0f);
   // Dissolved Oxygen mapping placeholder: DO (mg/L) = 16/3 * voltage
-  float dissolvedOxygen = (16.0 / 3.0) * voltage;
-  if (dissolvedOxygen < 0.0)
-    dissolvedOxygen = 0.0;
+  float dissolvedOxygen = (16.0f / 3.0f) * voltage;
+  if (dissolvedOxygen < 0.0f)
+    dissolvedOxygen = 0.0f;
   return dissolvedOxygen; // mg/L
 }
 
@@ -494,12 +810,28 @@ float readHumiditySensor() {
   return 0.0;
 }
 
+float readMoistureSensor() {
+  int rawAdc = analogRead(PIN_MOISTURE);
+  float voltage =
+      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_MOISTURE) / 1000.0f);
+  float moisturePercent = (voltage / ADC_VOLTAGE_REF) * 100.0f;
+  if (moisturePercent > 100.0f)
+    moisturePercent = 100.0f;
+  if (moisturePercent < 0.0f)
+    moisturePercent = 0.0f;
+  return moisturePercent; // %
+}
+
 // ==========================================
 // NETWORK ROBUSTNESS & WIFI MANAGEMENT
 // ==========================================
 void connectWiFi() {
   Serial.print("[WIFI] Connecting to SSID: ");
   Serial.println(ssid);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Disable modem sleep to prevent 100-300ms beacon wakeup jitter
+  netClient.setNoDelay(true); // Disable Nagle's algorithm for low-latency HTTP writes
 
   WiFi.begin(ssid, password);
 
@@ -515,21 +847,18 @@ void connectWiFi() {
     Serial.printf("[WIFI] Assigned Node IP Address: %s\n",
                   WiFi.localIP().toString().c_str());
   } else {
-    Serial.println("\n[WIFI] Connection timed out. Running in offline "
-                   "telemetry accumulation mode.");
+    Serial.println("\n[WIFI] Connection timed out. Will retry Wi-Fi automatically in background.");
   }
 }
 
 void checkWiFiConnection() {
   if (WiFi.status() != WL_CONNECTED) {
-    // Non-blocking reconnect trigger: only attempts connection setup if not
-    // already active
+    // Non-blocking reconnect trigger: avoids tearing down driver state via disconnect()+begin()
     static unsigned long lastWiFiCheck = 0;
     if (millis() - lastWiFiCheck >= 15000) {
       lastWiFiCheck = millis();
       Serial.println("[WIFI] Connection lost. Re-attempting handshake...");
-      WiFi.disconnect();
-      WiFi.begin(ssid, password);
+      WiFi.reconnect();
     }
   }
 }

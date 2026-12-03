@@ -1,250 +1,301 @@
-# Hydroponics Automation System — Project Specification
+# Hydroponics Automation System — Technical Specification (v2.0)
 
-## 1. Project Overview
-
-An IoT-based hydroponics automation system using an **ESP32 Wrover Kit** as the edge device and a **.NET Core** backend API for device management, data storage, and remote command/control. The ESP32 collects sensor data, reports it to the backend, and executes remote commands (LED control, peristaltic pump control via relay, restart, configuration updates).
-
-**Current device:** ESP32_001 (ESP32 Wrover Kit)
-**Project path (local dev):** `HydrophonincsAutomation/HydrophonincsAutomationWifi/HydrophonincsAutomationWifi.ino`
+> **Document Version:** `2.0.0` (Replaces legacy v1.0 draft)  
+> **Scope:** Authoritative specification of the implemented v2.0 platform (`ESP32Firmware`, `iot-backend`, `iot-frontend`, `iot-simulator`). Enterprise multi-tenant SaaS extensions are specified separately in [docs/ENTERPRISE-SAAS-BLUEPRINT.md](docs/ENTERPRISE-SAAS-BLUEPRINT.md).
 
 ---
 
-## 2. Architecture
+## 1. System Overview & Repository Layout
 
-```
-┌─────────────┐      HTTP (WiFi)      ┌──────────────────────┐
-│   ESP32     │ ───────────────────▶  │  .NET Core Web API   │
-│ Wrover Kit  │ ◀───────────────────  │  (Backend Server)    │
-└─────────────┘                       └──────────┬───────────┘
-      │                                          │
-      │ Relay control                            │ Entity Framework
-      ▼                                          ▼
-┌─────────────┐                       ┌──────────────────────┐
-│ Peristaltic │                       │   SQL Server DB      │
-│    Pump     │                       │ (Devices, Sensor     │
-└─────────────┘                       │  Data, Commands)     │
-                                       └──────────────────────┘
-```
+HydroFlow v2.0 is a real-time Controlled-Environment Agriculture (CEA) monitoring and control system built around an **ASP.NET Core 10** backend (`net10.0`, port `5119`), **SQL Server / LocalDB** via Entity Framework Core 10, a **SignalR** real-time hub (`/hubs/hydroponics`), a **Next.js 16 / React 19** web console (port `3000`), and three device/simulation endpoints:
 
-- **ESP32** polls the backend for commands every 5 seconds and sends sensor data every 30 seconds.
-- **Backend** stores device state, sensor history, and a command queue per device.
-- Communication is **HTTP (not HTTPS)** on the local network, using form-urlencoded POST for data and JSON for command payloads.
-
----
-
-## 3. Hardware Setup
-
-| Component | ESP32 Pin | Notes |
-|---|---|---|
-| Built-in LED | GPIO 2 | Status/test indicator |
-| Sensor (analog) | A0 | Example analog sensor (e.g., moisture/temperature) |
-| Relay (peristaltic pump control) | **GPIO 26** | Drives relay IN pin |
-
-**Relay wiring:**
-```
-ESP32 Pin 26 → Relay IN (control signal)
-ESP32 GND    → Relay GND
-ESP32 3.3V   → Relay VCC (or 5V, depending on relay module)
-
-Relay:
-- COM (Common)         → Power supply wire to pump
-- NO (Normally Open)    → Other wire to pump
-- NC (Normally Closed)  → Unused
-```
-
-⚠️ Pump is active when relay pin is driven **HIGH** in current code — verify against your relay module's logic (some relay boards are active-LOW).
-
----
-
-## 4. Network Configuration
-
-- ESP32 and the backend server **must be on the same local WiFi network**.
-- Find backend host IP via `ipconfig` (Windows) → look for **IPv4 Address** under the active **Wireless LAN adapter Wi-Fi** (not the IPv6 address).
-- Run backend bound to all interfaces so the ESP32 (a separate device) can reach it:
-  ```bash
-  dotnet run --urls="http://0.0.0.0:5119"
-  ```
-- ESP32 `serverURL` must match **both** the correct LAN IP and the port the backend is actually listening on.
-- Windows Firewall must allow inbound traffic on the chosen port:
-  ```bash
-  netsh advfirewall firewall add rule name="ESP32 API" dir=in action=allow protocol=TCP localport=5119
-  ```
-
-**Known-good example values from testing:**
-- Backend host IP: `192.168.1.26`
-- Port: `5119`
-- ESP32 assigned IP: `192.168.1.6`
-- Full base URL: `http://192.168.1.26:5119/api`
-
----
-
-## 5. ESP32 Firmware
-
-### 5.1 Libraries Required
-- `WiFi.h` (built-in ESP32 core)
-- `HTTPClient.h` (built-in ESP32 core)
-- `ArduinoJson.h` — **optional**. Install via Arduino IDE → Sketch → Include Library → Manage Libraries → search "ArduinoJson" (by Benoit Blanchon, v6.x). If you don't want the dependency, a manual string-parsing version (no ArduinoJson) is used instead — see `parseServerResponse()` below.
-
-### 5.2 Configuration Constants
-```cpp
-const char* ssid = "YOUR_WIFI_SSID";
-const char* password = "YOUR_WIFI_PASSWORD";
-const char* serverURL = "http://192.168.1.26:5119/api";  // match backend IP:port
-const char* deviceID = "ESP32_001";
-
-const int LED_PIN = 2;
-const int SENSOR_PIN = A0;
-const int PUMP_RELAY_PIN = 26;
-
-const unsigned long SENSOR_INTERVAL = 30000;       // send sensor data every 30s
-const unsigned long SERVER_CHECK_INTERVAL = 5000;  // poll for commands every 5s
-const int HTTP_TIMEOUT = 10000;                    // 10s HTTP timeout
-```
-
-### 5.3 Core Functions
-
-| Function | Purpose |
-|---|---|
-| `setup()` | Initializes pins, connects to WiFi |
-| `loop()` | Timing loop — calls `sendSensorData()` every 30s, `checkForCommands()` every 5s |
-| `sendSensorData()` | POSTs sensor readings (including pump/LED state) to `/sensor-data`; parses any commands in the response |
-| `checkForCommands()` | GETs `/commands?device_id=...`; handles HTTP 204 (no commands) vs 200 (commands present) |
-| `parseServerResponse(String response)` | Manual string-based JSON parsing (no library) — checks for `led_command`, `pump_command`, `pump_duration`, `restart`, `sensor_interval` keys |
-| `confirmCommand(String command)` | POSTs execution confirmation back to `/command-confirmation` |
-| `checkWiFiConnection()` | Reconnects WiFi if connection drops |
-
-### 5.4 Supported Remote Commands (via response JSON)
-- `led_command`: `"on"` / `"off"` → drives `LED_PIN`
-- `pump_command`: `"on"` / `"off"` → drives `PUMP_RELAY_PIN` directly
-- `pump_duration`: integer seconds (max 300 as a safety cap) → turns pump on, blocking `delay()` for that duration, then auto-off
-- `restart`: `true` → confirms, waits 3s, then `ESP.restart()`
-- `sensor_interval`: integer → intended to reconfigure `SENSOR_INTERVAL` (not yet wired to actually change the loop timing — placeholder confirmation only)
-
-⚠️ **Design note:** `pump_duration` uses a blocking `delay()`, which pauses all other ESP32 activity (including command polling and sensor sends) for the duration. For longer or safety-critical runs, consider a non-blocking `millis()`-based state machine instead.
-
----
-
-## 6. Backend (.NET Core Web API)
-
-### 6.1 Stack
-- ASP.NET Core Web API
-- Entity Framework Core + SQL Server (LocalDB for dev)
-- Swagger/OpenAPI enabled in development
-- CORS fully open (`AllowAnyOrigin/Method/Header`) to permit ESP32 and browser access
-
-### 6.2 Project Structure
-```
-IoTBackend/
-├── Program.cs
-├── Models/
-│   ├── Device.cs
-│   ├── SensorData.cs
-│   └── DeviceCommand.cs
-├── DTOs/
-│   └── DeviceDto.cs   (SensorDataDto, CommandResponseDto, CommandConfirmationDto, CreateCommandDto)
-├── Data/
-│   └── IoTDbContext.cs
-├── Services/
-│   ├── IDeviceService.cs / DeviceService.cs
-│   └── ICommandService.cs / CommandService.cs
-└── Controllers/
-    └── DeviceController.cs
-```
-
-### 6.3 Data Models
-- **Device**: `Id, DeviceId, Name, IsOnline, LastSeen, CreatedAt, SensorReadings[], Commands[]`
-- **SensorData**: `Id, DeviceId, Device, SensorValue, Temperature, LedState, PumpState, Timestamp, ReceivedAt`
-- **DeviceCommand**: `Id, DeviceId, Device, CommandType, CommandValue, Status (Pending/Sent/Executed/Failed), CreatedAt, ExecutedAt, Response`
-
-⚠️ **Known issue & fix (circular JSON reference):** Serializing `Device ↔ SensorReadings/Commands` navigation properties caused `JsonException: possible object cycle`. Fixed by:
-1. Adding `[JsonIgnore]` to the back-reference `Device` property on `SensorData` and `DeviceCommand`, **and/or**
-2. Configuring `ReferenceHandler.IgnoreCycles` + `DefaultIgnoreCondition = WhenWritingNull` in `Program.cs`'s `AddJsonOptions`, **and/or**
-3. Avoiding deep `.Include()` chains in `GetAllDevicesAsync()` (project into a flattened shape instead), using `.AsSplitQuery()` where includes are needed.
-
-### 6.4 API Endpoints
-
-| Method | Route | Called By | Purpose |
+| Component | Path | Target / Stack | Default Node ID(s) |
 |---|---|---|---|
-| `POST` | `/api/sensor-data` | ESP32 (every 30s) | Upload sensor/LED/pump state; response carries any pending commands |
-| `GET` | `/api/commands?device_id=X` | ESP32 (every 5s) | Poll for pending commands (204 = none, 200 = commands as JSON) |
-| `POST` | `/api/command-confirmation` | ESP32 | Confirm a command was executed |
-| `GET` | `/api/devices` | Dashboard/admin | List all registered devices |
-| `GET` | `/api/devices/{deviceId}` | Dashboard/admin | Device detail + recent readings/commands |
-| `POST` | `/api/devices/{deviceId}/commands` | Dashboard/admin/automation | Queue a new command for a device |
-| `GET` | `/api/devices/{deviceId}/sensor-data?count=100` | Dashboard/analytics | Historical sensor readings |
-| `GET` | `/api/devices/{deviceId}/commands` | Dashboard/audit | Command history + statuses |
-
-### 6.5 Command Payload Examples
-```json
-{"CommandType": "led", "CommandValue": "on"}
-{"CommandType": "pump", "CommandValue": "on"}
-{"CommandType": "pump", "CommandValue": "off"}
-{"CommandType": "pump_duration", "CommandValue": "30"}
-{"CommandType": "restart", "CommandValue": "true"}
-{"CommandType": "sensor_interval", "CommandValue": "60"}
-```
-
-### 6.6 Communication Flow
-
-**Sensor data + inline command delivery:**
-1. ESP32 reads sensors → POST `/api/sensor-data` (form-urlencoded)
-2. Backend persists reading, updates device `LastSeen`/`IsOnline`
-3. Backend looks up pending commands for that device, returns them in the JSON response body
-4. ESP32 parses response, executes any commands immediately, then confirms via `/api/command-confirmation`
-
-**Dedicated polling:**
-1. ESP32 → GET `/api/commands?device_id=ESP32_001` every 5s
-2. Backend returns 204 (nothing pending) or 200 + JSON commands
-3. Commands are marked `Sent` once retrieved
-4. ESP32 executes → POSTs confirmation → backend marks `Executed`/`Failed`
-
-**Auto-registration:**
-- First sensor-data POST from an unknown `device_id` auto-creates a `Device` row — no manual provisioning needed.
+| **Production ESP32 Firmware** | `ESP32Firmware/ESP32Firmware.ino` | Arduino C++ (`ESP32 Wrover Kit / DevKitC`), `FIRMWARE_VERSION "2.0.0"` | `ESP32_001` |
+| **Offline Calibration Firmware** | `ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino` | Arduino C++ (`115200` baud Serial Monitor, no Wi-Fi/HTTP) | Bench local |
+| **Backend API, Simulator & Workers** | `iot-backend/` | ASP.NET Core 10 (`net10.0`), EF Core 10, SQL Server, SignalR, Swagger | `ESP32_SIM_001` (seeded virtual node) |
+| **Web Dashboard & Hardware Lab** | `iot-frontend/` | Next.js `16.2.10`, React `19.2.4`, TypeScript 5, `@microsoft/signalr` `^11.0.0`, Recharts `^3.9.2` | Multi-node console |
+| **Headless CLI Simulator** | `iot-simulator/Program.cs` | .NET 10 Console App (`net10.0`), `FirmwareVersion = "2.0.0-cli"` | `ESP32_CLI_SIM_001` |
 
 ---
 
-## 7. Setup Instructions (Recap)
+## 2. ESP32 Firmware & Edge Communication Protocol (`v2.0.0`)
 
-### Backend
-```bash
-dotnet new webapi -n IoTBackend
-cd IoTBackend
-dotnet add package Microsoft.EntityFrameworkCore.SqlServer
-dotnet add package Microsoft.EntityFrameworkCore.Tools
+### 2.1 Network, Timing & Memory Profile
 
-# appsettings.json → ConnectionStrings:DefaultConnection
-dotnet ef migrations add InitialCreate
-dotnet ef database update
+- **Transport:** HTTP/1.1 over local Wi-Fi (`WiFi.mode(WIFI_STA)`), persistent `WiFiClient netClient` with `http.setReuse(true)` (HTTP keep-alive) and `netClient.setNoDelay(true)` (`TCP_NODELAY`).
+- **Radio Stability:** `WiFi.setSleep(false)` disables ESP32 modem sleep to eliminate `100–300 ms` DTIM beacon wakeup jitter.
+- **Fail-Fast Timeouts:** `HTTP_TIMEOUT = 1500` ms (`setConnectTimeout` and `setTimeout`) so transient LAN drops do not stall the non-blocking `millis()` control loop.
+- **Non-Blocking Reconnect:** `checkWiFiConnection()` invokes `WiFi.reconnect()` every `15000 ms` when disconnected without tearing down driver state.
+- **Telemetry Cadence:** `sensorInterval = 2000` ms (`2s` default, dynamically adjustable `1–3600s` via `sensor_interval` command). Also triggered immediately via `telemetryDirty = true` on any actuator state change (`led`, `pump`, `pump_duration` start/completion, or `gpio_write` on `GPIO 2` / `GPIO 26`).
+- **Staggered Command Polling:** When `sensorInterval <= 2500` ms, `fetchPendingCommands()` (`GET /api/commands?device_id=...`) is staggered mid-cycle (`1000 ms` after upload, or `sensorInterval / 2` if `<= 1500 ms`) so GET polling never collides on the same loop tick as `POST /api/sensor-data` (which already returns inline pending commands). When `sensorInterval > 2500` ms, GET polling runs every `commandInterval = 5000` ms.
+- **Zero-Fragmentation Buffers:** Outgoing payloads use stack-allocated `char postBody[512]` (telemetry) and `char postBody[384]` (confirmations). Incoming command arrays are parsed with `JsonDocument` (ArduinoJson v7+) or `StaticJsonDocument<4096>` (ArduinoJson v6).
 
-dotnet run --urls="http://0.0.0.0:5119"
-```
+### 2.2 Telemetry Payload (`POST /api/sensor-data`)
 
-### ESP32
-1. Install ESP32 board support in Arduino IDE.
-2. (Optional) Install `ArduinoJson` library, or use the no-library string-parsing variant.
-3. Set `ssid`, `password`, `serverURL` (must match backend LAN IP + port), `deviceID`.
-4. Wire relay to GPIO 26 as described in §3.
-5. Upload and open Serial Monitor at 115200 baud to verify WiFi connect, IP assigned, and successful POST/GET cycles.
+`HardwareController.PostSensorData` accepts **both** `application/x-www-form-urlencoded` (used by ESP32 and `iot-simulator`) and `application/json`.
 
----
-
-## 8. Known Issues / Troubleshooting Log
-
-| Symptom | Cause | Fix |
+| Field (`form` / JSON) | Type | Mapping & Units |
 |---|---|---|
-| `fatal error: ArduinoJson.h: No such file or directory` | Library not installed | Install via Library Manager, or use manual string-parsing version |
-| `Connection failed: -1` repeatedly | ESP32 `serverURL` IP/port didn't match backend's actual LAN IP/port, or server not bound to `0.0.0.0` | Match ipconfig IPv4 address + actual listening port; run with `--urls="http://0.0.0.0:PORT"`; allow port through firewall |
-| `JsonException: possible object cycle detected` on `/api/devices` or `/api/devices/{id}` | EF navigation properties (`Device ↔ SensorReadings/Commands`) causing circular serialization | `[JsonIgnore]` on back-references + `ReferenceHandler.IgnoreCycles` in JSON options + avoid deep `.Include()` in list queries |
+| `device_id` | `string` (required) | Unique node identifier (auto-registers `Device` row on first POST) |
+| `sensor_value` | `float` | Root zone moisture (`%`) from `PIN_MOISTURE` (`GPIO 33`) / simulator; exposed as `moisture` on `SensorData` |
+| `temperature` | `float` | Water temperature (`°C`) |
+| `ph` | `float` | Reservoir pH (`0–14`), adjusted server-side by `SystemSettings.CalibrationPhOffset` when `"ph"` is in `active_sensors` |
+| `tds` | `float` | Total Dissolved Solids (`ppm`), scaled server-side by `SystemSettings.CalibrationTdsFactor` when `"tds"` is in `active_sensors` |
+| `water_level` | `float` | Reservoir fill level (`0–100%`) |
+| `dissolved_oxygen` | `float` | Dissolved oxygen (`mg/L`) |
+| `ambient_temp` | `float` | Greenhouse / polyhouse air temperature (`°C`) |
+| `humidity` | `float` | Greenhouse / polyhouse relative humidity (`% RH`) |
+| `led_state` | `string` | `"on"` / `"off"` (normalized from `on/off/1/0/true/high`) |
+| `pump_state` | `string` | `"on"` / `"off"` (normalized from `on/off/1/0/true/high`) |
+| `active_sensors` | `string?` | Comma-separated active channels (e.g., `"tds"` or `"ph,tds,temperature,waterLevel,dissolvedOxygen,ambientTemp,humidity,moisture"`) |
+| `system` | `string?` | Optional system type (`NFT`, `DWC`, `DUTCH_BUCKET`, `DRIP`, `AEROPONICS`, `POLYHOUSE`) |
+| `firmware_version` | `string?` | Firmware identifier (e.g., `"2.0.0"`, `"2.0.0-cli"`, `"2.1.0-sim"`) |
+| `mac_address` | `string?` | Optional device MAC address |
+| `ip_address` | `string?` | Optional device IP (falls back to `HttpContext.Connection.RemoteIpAddress`) |
 
 ---
 
-## 9. Open Items / Suggested Next Steps
+## 3. Hardware Pinout & Relay Safety Specification
 
-- [ ] Wire up `sensor_interval` command to actually change `SENSOR_INTERVAL` at runtime (currently only confirmed, not applied)
-- [ ] Replace blocking `delay()` in `pump_duration` handling with a non-blocking `millis()`-based timer so command polling/sensor sends aren't paused mid-pump-cycle
-- [ ] Verify relay active-HIGH vs active-LOW logic against the actual relay module in use
-- [ ] Add authentication/API key for device and management endpoints (currently open, CORS wide open, HTTP not HTTPS)
-- [ ] Add a simple web dashboard for device monitoring and manual pump/LED control
-- [ ] Add real sensor reading logic (currently temperature is simulated with `random()`)
-- [ ] Consider moving pump safety limits (max duration, cooldown between runs) into backend validation, not just ESP32-side
-- [ ] Add persistent storage/retry queue on ESP32 side for failed uploads (currently just logs the failure)
+### 3.1 ESP32 GPIO Pin Assignment
+
+All analog inputs use **ADC1** (`GPIO 32–36`) with `ADC_11db` attenuation so Wi-Fi never conflicts with **ADC2**.
+
+| Pin | Mode / Bus | Firmware Constant | Function |
+|---|---|---|---|
+| `GPIO 2` | `OUTPUT` | `STATUS_LED_PIN` | Status / Grow LED indicator (default `LOW`) |
+| `GPIO 26` | `OUTPUT` | `PUMP_RELAY_PIN` | Peristaltic Pump Relay control signal (Active-HIGH, default `LOW`) |
+| `GPIO 32` | `ADC1_CH4` | `PIN_TDS_PROBE` | DFRobot Gravity Analog TDS probe (`30`-sample median @ `40 ms`, `analogReadMilliVolts` eFuse + `rawAdc == 0` dry guard) |
+| `GPIO 36` | `ADC1_CH0` | `PIN_PH_PROBE` | Analog pH probe (`7.0 + (1.65 - V) * 3.5`, clamped `0–14`) |
+| `GPIO 34` | `ADC1_CH6` | `PIN_WATER_LEVEL` | Water level sensor (`(raw / 4095) * 100%`) |
+| `GPIO 35` | `ADC1_CH7` | `PIN_DO_PROBE` | Dissolved Oxygen probe (`(16/3) * V` placeholder mapping) |
+| `GPIO 33` | `ADC1_CH5` | `PIN_MOISTURE` | Root Zone Moisture Probe (`0–3.3V` linear `0–100%` via `analogReadMilliVolts`) |
+| `GPIO 4` | `OneWire` | Sim DS18B20 | Virtual simulator: DS18B20 Water Temp (`°C`); Physical firmware: `readWaterTempSensor` TODO stub |
+| `GPIO 15` | `DHT22` | Sim DHT22 | Virtual simulator: Ambient Temp & Humidity (`°C / %RH`); Physical firmware: `readAmbientTempSensor` / `readHumiditySensor` TODO stubs |
+
+**Whitelisted `SAFE_OUTPUT_GPIOS` for `gpio_write`:** `{2, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27}` (enforced identically across `DeviceService.cs`, `HardwareSimulatorService.cs`, `ESP32Firmware.ino`, and `iot-simulator/Program.cs`).
+
+### 3.2 High-Side Series Relay Wiring (Peristaltic Pump)
+
+To prevent accidental pump energization on boot or MCU reset and isolate pump load power from the `3.3V` logic rail, wire the relay in **high-side series** on the **Normally Open (NO)** contact:
+
+```text
+Pump DC Power Supply (+) ──────────▶ Relay COM (Common)
+Relay NO (Normally Open) ──────────▶ Peristaltic Pump (+)
+Pump DC Power Supply (-) ──────────▶ Peristaltic Pump (-)
+Relay NC (Normally Closed)           [Unconnected]
+
+ESP32 GPIO 26            ──────────▶ Relay IN (Signal)
+ESP32 GND                ──────────▶ Relay GND
+ESP32 5V / 3.3V          ──────────▶ Relay VCC (per relay module coil spec)
+```
+
+> **Fail-Safe Behavior:** On `setup()` and immediately upon receiving a `restart` command, the firmware forces `PUMP_RELAY_PIN` (`GPIO 26`) `LOW`, opening `COM -> NO` and stopping the pump before rebooting.
+
+---
+
+## 4. Complete REST API & SignalR Specification
+
+Base URL (Development): `http://localhost:5119` (or `http://0.0.0.0:5119` for LAN access).
+
+### 4.1 REST Controllers (10 Controllers)
+
+| Controller | Method & Route | Caller | Description & Behavior |
+|---|---|---|---|
+| **HardwareController** | `POST /api/sensor-data` | ESP32 / CLI Sim | Accepts form-urlencoded or JSON telemetry, auto-registers device, applies `SystemSettings` calibration offsets, evaluates threshold alerts, claims `Pending` / retries `Sent` commands (`>20s`, max 3 attempts), persists, broadcasts SignalR events, returns `200 OK` with `DeviceCommand[]` |
+| | `GET /api/commands?device_id={id}` | ESP32 / CLI Sim | Claims `Pending` commands -> marks `Sent`, updates `LastSeen`/`IsOnline`, broadcasts `CommandUpdated`; returns `204 No Content` if empty or `200 OK` with `DeviceCommand[]` |
+| | `POST /api/command-confirmation` | ESP32 / CLI Sim | Accepts form-urlencoded or JSON `{ device_id, command_id, status, response }`; marks `Executed` or `Failed`, sets `ExecutedAt`, broadcasts `CommandUpdated` |
+| | `GET /api/commands/queue` | Frontend UI | Lists the latest 50 commands across all statuses ordered by `CreatedAt DESC` |
+| | `DELETE /api/commands/queue` | Frontend UI | Marks `Pending`/`Sent` commands `Failed` (`"Cleared from queue by operator"`), removes resolved rows, and broadcasts `CommandUpdated` |
+| **DeviceController** | `GET /api/devices` | Frontend UI | Lists all `Device` rows with latest 1 `SensorData` reading (split query) |
+| | `GET /api/devices/{deviceId}` | Frontend UI | Returns single `Device` with latest 50 readings & 20 commands |
+| | `GET /api/devices/{deviceId}/commands?limit=50` | Frontend UI | Returns command history (`limit` clamped `1..200`) |
+| | `POST /api/devices/{deviceId}/commands` | Frontend UI | Validates & queues command (`deviceId` or `"all"` for all online devices); broadcasts `CommandUpdated` and notifies `HardwareSimulatorService` for immediate pickup |
+| | `PUT /api/devices/{deviceId}` | Frontend UI | Updates `Name` and `System` (`NFT`, `DWC`, etc.); broadcasts `DeviceUpdated` & `StatsUpdated` |
+| | `DELETE /api/devices/{deviceId}` | Frontend UI | Removes device (cascading readings/commands); broadcasts `StatsUpdated` |
+| **TelemetryController** | `GET /api/devices/{deviceId}/telemetry?hours=24` | Frontend UI | Returns historical `SensorData` (`hours` clamped `1..720`, max `2000` rows, `Timestamp DESC`) |
+| | `GET /api/devices/{deviceId}/telemetry/latest` | Frontend UI | Returns latest `SensorData` row or `404` |
+| **AlertsController** | `GET /api/alerts` | Frontend UI | Returns all `AlertLog` records ordered by `Timestamp DESC` |
+| | `POST /api/alerts/{id}/resolve` | Frontend UI | Marks alert `Resolved = true`, sets `ResolvedAt`, broadcasts `AlertUpdated` & `StatsUpdated` |
+| | `DELETE /api/alerts/resolved` | Frontend UI | Deletes resolved alerts; broadcasts `AlertsCleared` & `StatsUpdated` |
+| **SchedulesController** | `GET /api/schedules` | Frontend UI | Lists `AutomationSchedule` rows ordered by `TimeStart` |
+| | `POST /api/schedules` | Frontend UI | Creates schedule (auto-generates `sch-...` ID if empty); broadcasts `SchedulesUpdated` |
+| | `PUT /api/schedules/{id}` | Frontend UI | Updates schedule fields; broadcasts `SchedulesUpdated` |
+| | `DELETE /api/schedules/{id}` | Frontend UI | Deletes schedule; broadcasts `SchedulesUpdated` |
+| **SettingsController** | `GET /api/settings` | Frontend UI | Returns global `SystemSettings` row (or defaults) |
+| | `PUT /api/settings` | Frontend UI | Validates `Min < Max`, `WaterLevelMin` in `0..100`, `CalibrationTdsFactor > 0`; persists & broadcasts `SettingsUpdated` |
+| **StatsController** | `GET /api/stats` | Frontend UI | Computes `SystemStatsDto` (`TotalSystems`, `ActiveSystems`, `AlertSystems`, `OnlineDevices`, `OfflineDevices`, `AveragePh`, `AverageTds`, `AverageWaterTemp`, `AverageDissolvedOxygen`) |
+| **GrowthObservationsController** | `GET /api/growth` | Frontend UI | Lists `GrowthObservation` entries (`Date DESC, CreatedAt DESC`) |
+| | `POST /api/growth` | Frontend UI | Creates observation (auto-generates `obs-...` ID if empty, sets `CreatedAt` UTC) |
+| | `DELETE /api/growth/{id}` | Frontend UI | Deletes observation by ID |
+| **CircuitController** | `GET /api/circuit/{deviceId}` | Frontend UI (`/circuit`) | Returns persisted `CircuitLayoutDto` (`ComponentsJson`, `WiresJson`, `UpdatedAt`) |
+| | `POST /api/circuit/{deviceId}` | Frontend UI (`/circuit`) | Upserts `CircuitLayout` for `deviceId` and broadcasts `CircuitUpdated` |
+| **SimulatorController** | `GET /api/simulator/nodes` | Frontend UI (`/simulator`) | Lists active virtual ESP32 nodes (`SimulatedNodeStateDto[]`) |
+| | `POST /api/simulator/nodes` | Frontend UI (`/simulator`) | Spawns a new virtual node (`CreateSimulatedNodeDto`, supports `TdsOnlyMode`) |
+| | `POST /api/simulator/nodes/{deviceId}/start` | Frontend UI (`/simulator`) | Starts virtual node tick & telemetry loop |
+| | `POST /api/simulator/nodes/{deviceId}/stop` | Frontend UI (`/simulator`) | Stops virtual node, turns pump off, marks DB device offline immediately |
+| | `POST /api/simulator/nodes/{deviceId}/sample` | Frontend UI (`/simulator`) | Triggers immediate ADC sample & telemetry push |
+| | `PUT` / `PATCH /api/simulator/nodes/{deviceId}/pins` | Frontend UI (`/simulator`) | Patches pin values, `Enable*` flags, relays, `SensorIntervalMs` (`500..3600000`), `ClosedLoopPhysics`, optional `PushImmediately` |
+| | `DELETE /api/simulator/nodes/{deviceId}` | Frontend UI (`/simulator`) | Removes a virtual simulator node from `HardwareSimulatorService` |
+| | `POST /api/simulator/nodes/{deviceId}/preset` | Frontend UI (`/simulator`) | Applies named preset: `optimal`, `tds_only`, `nutrient_burn`, `ph_crash`, `low_water` |
+| | `GET /api/simulator/logs?deviceId=&limit=200` | Frontend UI (`/simulator`) | Returns ring-buffered serial monitor logs (`limit` clamped `1..500`, max `300` stored per device) |
+| | `DELETE /api/simulator/logs?deviceId=` | Frontend UI (`/simulator`) | Clears serial logs for one device or all devices |
+
+### 4.2 Supported Remote Command Types (6 Commands)
+
+Validated by `DeviceService.ValidateAndNormalizeCommand` and executed by `ESP32Firmware.ino`, `iot-simulator/Program.cs`, and `HardwareSimulatorService.cs`:
+
+| `CommandType` | Allowed `CommandValue` | Execution Semantics |
+|---|---|---|
+| `led` | `on`, `off`, `1`, `0` | Normalized to `"on"` / `"off"`; drives `GPIO 2` (`STATUS_LED_PIN`) and triggers immediate telemetry sync |
+| `pump` | `on`, `off`, `1`, `0` | Normalized to `"on"` / `"off"`; manual override for `GPIO 26` (`PUMP_RELAY_PIN`), cancels any active `pump_duration` timer, triggers immediate telemetry sync |
+| `pump_duration` | Integer `1–300` (seconds) | Non-blocking `millis()` timer on ESP32 (`pumpDurationMs = sec * 1000`); turns `GPIO 26` `HIGH`, confirms `"Watering started for {sec}s"`, auto-offs & syncs upon completion |
+| `sensor_interval` | Integer `1–3600` (seconds) | Dynamically updates `sensorInterval` (`sec * 1000 ms`) at runtime without rebooting |
+| `gpio_write` | `<pin>:<0\|1\|on\|off\|high\|low>` (`SAFE_OUTPUT_GPIOS` enforced) | Backend, Simulator, and ESP32 verify `pin` is in `SAFE_OUTPUT_GPIOS` `{2,16,17,18,19,21,22,23,25,26,27}`; updates `currentLedState`/`currentPumpState` & sets `telemetryDirty` if pin is `2` or `26` |
+| `restart` | Any (e.g., `"now"`, `"true"`) | Immediately sets `PUMP_RELAY_PIN` `LOW` (safety cutoff), posts `"Executed"` confirmation, waits `3s` (physical) / `2s` (virtual), then reboots |
+
+### 4.3 SignalR Hub Contract (`/hubs/hydroponics`)
+
+- **Client -> Server Hub Methods (`HydroponicsHub`):**
+  - `JoinDeviceGroup(string deviceId)` / `LeaveDeviceGroup(string deviceId)`
+  - `UpdateSimulatorPins(string deviceId, SimulatorPinPatchDto patch)` -> `SimulatedNodeStateDto?`
+  - `TriggerSimulatorSample(string deviceId)` -> `SimulatedNodeStateDto?`
+- **Server -> Client Broadcast Events (`RealtimeBroadcaster`):**
+  - `TelemetryReceived(SensorData)`
+  - `DeviceUpdated(Device)` / `DeviceDeleted({ deviceId })`
+  - `CommandUpdated(DeviceCommand)`
+  - `AlertCreated(AlertLog)` / `AlertUpdated(AlertLog)` / `AlertsCleared()`
+  - `StatsUpdated(SystemStatsDto)`
+  - `SettingsUpdated(SystemSettings)`
+  - `SchedulesUpdated(AutomationSchedule[])`
+  - `CircuitUpdated(CircuitLayoutDto)`
+  - `SimulatorNodeUpdated(SimulatedNodeStateDto)` / `SimulatorSerialLog(SimulatorSerialLogDto)`
+
+---
+
+## 5. SQL Server Database Schema (8 Entities)
+
+All `DateTime` and `DateTime?` properties across all 8 entities are enforced to `DateTimeKind.Utc` via EF Core `ValueConverter`s in `IoTDbContext.OnModelCreating` so `System.Text.Json` always emits ISO-8601 UTC strings ending in `Z`.
+
+```mermaid
+erDiagram
+    DEVICES ||--o{ SENSOR_DATA : "has readings (FK DeviceId)"
+    DEVICES ||--o{ DEVICE_COMMANDS : "receives commands (FK DeviceId)"
+    DEVICES ||--o| CIRCUIT_LAYOUTS : "optional layout (Unique DeviceId)"
+    DEVICES ||--o{ ALERT_LOGS : "raises alerts (logical DeviceId)"
+    DEVICES ||--o{ AUTOMATION_SCHEDULES : "targeted by (TargetDevice)"
+
+    DEVICES {
+        int Id PK
+        nvarchar DeviceId UK
+        nvarchar Name
+        nvarchar System
+        bit IsOnline
+        bit IsSimulated
+        nvarchar IpAddress
+        nvarchar MacAddress
+        nvarchar FirmwareVersion
+        nvarchar ActiveSensors
+        datetime2 LastSeen
+        datetime2 CreatedAt
+    }
+
+    SENSOR_DATA {
+        int Id PK
+        nvarchar DeviceId FK
+        real SensorValue
+        real Temperature
+        real Ph
+        real Tds
+        real WaterLevel
+        real DissolvedOxygen
+        real AmbientTemp
+        real Humidity
+        nvarchar LedState
+        nvarchar PumpState
+        nvarchar ActiveSensors
+        datetime2 Timestamp
+        datetime2 ReceivedAt
+    }
+
+    DEVICE_COMMANDS {
+        int Id PK
+        nvarchar DeviceId FK
+        nvarchar CommandType
+        nvarchar CommandValue
+        nvarchar Status
+        datetime2 CreatedAt
+        datetime2 ExecutedAt
+        nvarchar Response
+    }
+
+    SYSTEM_SETTINGS {
+        int Id PK
+        nvarchar BackendUrl
+        bit UseMock
+        real CalibrationPhOffset
+        real CalibrationTdsFactor
+        real PhMin
+        real PhMax
+        real TdsMin
+        real TdsMax
+        real TempMin
+        real TempMax
+        real WaterLevelMin
+        real HumidityMin
+        real HumidityMax
+    }
+
+    AUTOMATION_SCHEDULES {
+        nvarchar Id PK
+        nvarchar Name
+        nvarchar Description
+        nvarchar Type
+        nvarchar TimeStart
+        nvarchar TimeEnd
+        int Duration
+        bit Active
+        nvarchar TargetDevice
+    }
+
+    ALERT_LOGS {
+        nvarchar Id PK
+        nvarchar DeviceId
+        nvarchar DeviceName
+        nvarchar Severity
+        nvarchar Message
+        datetime2 Timestamp
+        bit Resolved
+        datetime2 ResolvedAt
+        nvarchar SensorType
+        real Value
+    }
+
+    GROWTH_OBSERVATIONS {
+        nvarchar Id PK
+        nvarchar Date
+        nvarchar PlantName
+        nvarchar Stage
+        float HeightCm
+        nvarchar Health
+        nvarchar Notes
+        datetime2 CreatedAt
+    }
+
+    CIRCUIT_LAYOUTS {
+        int Id PK
+        nvarchar DeviceId UK
+        nvarchar ComponentsJson
+        nvarchar WiresJson
+        datetime2 UpdatedAt
+    }
+```
+
+### Composite & Unique Indexes (`IoTDbContext`)
+
+- `Devices`: Unique index on `(DeviceId)` (principal key for `SensorData` and `DeviceCommands`)
+- `SensorData`: Composite index on `(DeviceId, Timestamp)` for fast time-window history and latest-reading queries
+- `DeviceCommands`: Composite index on `(DeviceId, Status, CreatedAt)` for low-latency pending/retry command polling
+- `AlertLogs`: Composite index on `(Resolved, Timestamp)` for open-alert KPI aggregation and dashboard feeds
+- `CircuitLayouts`: Unique index on `(DeviceId)` for per-device breadboard schematic persistence

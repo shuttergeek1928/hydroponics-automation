@@ -1,11 +1,11 @@
+using System;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
 using IoTBackend.Data;
 using IoTBackend.Models;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Threading.Tasks;
 
 namespace IoTBackend.Controllers
 {
@@ -21,44 +21,44 @@ namespace IoTBackend.Controllers
         }
 
         [HttpGet]
-        public async Task<IActionResult> GetObservations()
+        public async Task<IActionResult> GetObservations(CancellationToken ct)
         {
             var observations = await _context.GrowthObservations
+                .AsNoTracking()
                 .OrderByDescending(o => o.Date)
                 .ThenByDescending(o => o.CreatedAt)
-                .ToListAsync();
+                .ToListAsync(ct);
 
             return Ok(observations);
         }
 
         [HttpPost]
-        public async Task<IActionResult> Create([FromBody] GrowthObservation observation)
+        public async Task<IActionResult> Create([FromBody] GrowthObservation observation, CancellationToken ct)
         {
-            if (string.IsNullOrEmpty(observation.Id))
+            if (string.IsNullOrWhiteSpace(observation.Id))
             {
-                observation.Id = $"obs-{Guid.NewGuid().ToString("N").Substring(0, 8)}";
+                observation.Id = $"obs-{Guid.NewGuid():N}"[..12];
             }
 
             observation.CreatedAt = DateTime.UtcNow;
 
             _context.GrowthObservations.Add(observation);
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
             return Ok(observation);
         }
 
         [HttpDelete("{id}")]
-        public async Task<IActionResult> Delete(string id)
+        public async Task<IActionResult> Delete(string id, CancellationToken ct)
         {
-            var existing = await _context.GrowthObservations.FindAsync(id);
+            var existing = await _context.GrowthObservations.FindAsync(new object[] { id }, ct);
             if (existing == null)
             {
                 return NotFound();
             }
 
             _context.GrowthObservations.Remove(existing);
-            await _context.SaveChangesAsync();
+            await _context.SaveChangesAsync(ct);
             return NoContent();
         }
     }
 }
-

@@ -1,8 +1,8 @@
 // src/app/growth/page.tsx
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { motion, AnimatePresence } from "framer-motion";
+import React, { useCallback, useEffect, useState } from "react";
+import { motion } from "framer-motion";
 import {
   Sprout,
   Plus,
@@ -10,13 +10,18 @@ import {
   Ruler,
   HeartPulse,
   Trash2,
-  Check,
-  FileText
+  FileText,
+  RefreshCw,
 } from "lucide-react";
 import { api, GrowthObservation } from "@/lib/api";
+import { useRealtime } from "@/lib/realtime";
+import { useToast } from "@/components/ui/Toast";
 import PageTransition from "@/components/PageTransition";
 
 export default function PlantGrowthTrackerPage() {
+  const { useMock } = useRealtime();
+  const { showToast } = useToast();
+
   const [observations, setObservations] = useState<GrowthObservation[]>([]);
   const [date, setDate] = useState(() => new Date().toISOString().split("T")[0]);
   const [plantName, setPlantName] = useState("");
@@ -24,22 +29,48 @@ export default function PlantGrowthTrackerPage() {
   const [heightCm, setHeightCm] = useState("");
   const [health, setHealth] = useState<GrowthObservation["health"]>("Good");
   const [notes, setNotes] = useState("");
-  const [savedNotice, setSavedNotice] = useState(false);
   const [loading, setLoading] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
-  const loadObservations = async () => {
+  const loadObservations = useCallback(async () => {
+    setLoading(true);
     try {
       const data = await api.getGrowthObservations();
       setObservations(data);
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to load plant growth observations.", "error");
     } finally {
       setLoading(false);
     }
-  };
+  }, [showToast]);
 
   useEffect(() => {
-    loadObservations();
-  }, []);
+    let cancelled = false;
+    (async () => {
+      await Promise.resolve();
+      if (cancelled) return;
+      setLoading(true);
+      try {
+        const data = await api.getGrowthObservations();
+        if (!cancelled) {
+          setObservations(data);
+        }
+      } catch (err) {
+        console.error(err);
+        if (!cancelled) {
+          showToast("Failed to load plant growth observations.", "error");
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast, useMock]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -59,17 +90,25 @@ export default function PlantGrowthTrackerPage() {
       setPlantName("");
       setHeightCm("");
       setNotes("");
-      setSavedNotice(true);
-      setTimeout(() => setSavedNotice(false), 3000);
       await loadObservations();
+      showToast("Daily growth observation logged!", "success");
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to save observation.", "error");
     } finally {
       setSubmitting(false);
     }
   };
 
   const handleDelete = async (id: string) => {
-    await api.deleteGrowthObservation(id);
-    await loadObservations();
+    try {
+      await api.deleteGrowthObservation(id);
+      await loadObservations();
+      showToast("Observation deleted.", "info");
+    } catch (err) {
+      console.error(err);
+      showToast("Failed to delete observation.", "error");
+    }
   };
 
   const getHealthBadge = (status: GrowthObservation["health"]) => {
@@ -110,23 +149,18 @@ export default function PlantGrowthTrackerPage() {
             Plant Growth Tracker
           </h1>
           <p className="text-text-muted mt-1">
-            Record and review daily plant observations, height measurements, and crop health notes.
+            Record and review daily plant observations, height measurements, and
+            crop health notes.
           </p>
         </div>
+        <button
+          onClick={() => void loadObservations()}
+          className="btn-secondary text-xs h-10 px-4 flex items-center gap-2 self-start md:self-auto"
+        >
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+          Refresh Log
+        </button>
       </div>
-
-      <AnimatePresence>
-        {savedNotice && (
-          <motion.div
-            initial={{ opacity: 0, y: -10 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            className="mb-6 p-4 bg-primary-light text-primary-dark border border-primary/20 rounded-2xl text-xs font-semibold flex items-center gap-2"
-          >
-            <Check className="w-4 h-4" /> Daily observation logged successfully!
-          </motion.div>
-        )}
-      </AnimatePresence>
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
         {/* Left Column: Simple Entry Form */}
@@ -172,7 +206,9 @@ export default function PlantGrowthTrackerPage() {
                   </label>
                   <select
                     value={stage}
-                    onChange={(e) => setStage(e.target.value as GrowthObservation["stage"])}
+                    onChange={(e) =>
+                      setStage(e.target.value as GrowthObservation["stage"])
+                    }
                     className="w-full bg-surface border border-border px-3 py-2.5 rounded-xl text-xs focus:outline-none focus:border-primary font-semibold"
                   >
                     <option value="Seedling">Seedling</option>
@@ -189,7 +225,9 @@ export default function PlantGrowthTrackerPage() {
                   </label>
                   <select
                     value={health}
-                    onChange={(e) => setHealth(e.target.value as GrowthObservation["health"])}
+                    onChange={(e) =>
+                      setHealth(e.target.value as GrowthObservation["health"])
+                    }
                     className="w-full bg-surface border border-border px-3 py-2.5 rounded-xl text-xs focus:outline-none focus:border-primary font-semibold"
                   >
                     <option value="Excellent">Excellent</option>
@@ -202,7 +240,10 @@ export default function PlantGrowthTrackerPage() {
 
               <div>
                 <label className="block text-xs font-bold text-text-muted uppercase tracking-wider mb-1.5">
-                  Height (cm) <span className="text-[10px] font-normal lowercase">(optional)</span>
+                  Height (cm){" "}
+                  <span className="text-[10px] font-normal lowercase">
+                    (optional)
+                  </span>
                 </label>
                 <input
                   type="number"
@@ -231,10 +272,11 @@ export default function PlantGrowthTrackerPage() {
 
               <button
                 type="submit"
+                disabled={submitting}
                 className="w-full btn-primary h-11 text-xs font-bold flex items-center justify-center gap-2"
               >
                 <Plus className="w-4 h-4" />
-                Save Observation
+                {submitting ? "Saving..." : "Save Observation"}
               </button>
             </form>
           </div>
@@ -249,12 +291,19 @@ export default function PlantGrowthTrackerPage() {
             </h2>
           </div>
 
-          {observations.length === 0 ? (
+          {loading && observations.length === 0 ? (
+            <div className="flex items-center justify-center py-16">
+              <RefreshCw className="w-7 h-7 text-primary animate-spin" />
+            </div>
+          ) : observations.length === 0 ? (
             <div className="bg-white border border-dashed border-border rounded-3xl p-12 text-center">
               <Sprout className="w-10 h-10 text-text-muted mx-auto mb-3 opacity-50" />
-              <h3 className="text-sm font-bold text-text">No observations recorded yet</h3>
+              <h3 className="text-sm font-bold text-text">
+                No observations recorded yet
+              </h3>
               <p className="text-xs text-text-muted mt-1">
-                Use the form on the left to add your first daily plant growth entry.
+                Use the form on the left to add your first daily plant growth
+                entry.
               </p>
             </div>
           ) : (
@@ -268,7 +317,9 @@ export default function PlantGrowthTrackerPage() {
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2 mb-3">
                     <div>
-                      <h3 className="text-base font-bold text-text">{obs.plantName}</h3>
+                      <h3 className="text-base font-bold text-text">
+                        {obs.plantName}
+                      </h3>
                       <div className="flex items-center gap-1.5 text-xs text-text-muted mt-0.5">
                         <Calendar className="w-3.5 h-3.5" />
                         <span>{obs.date}</span>
@@ -291,16 +342,16 @@ export default function PlantGrowthTrackerPage() {
                         <HeartPulse className="w-3 h-3" />
                         {obs.health}
                       </span>
-                      {obs.heightCm !== undefined && (
+                      {obs.heightCm !== undefined && obs.heightCm !== null && (
                         <span className="px-2.5 py-1 rounded-xl text-[10px] font-bold bg-surface text-text border border-border flex items-center gap-1">
                           <Ruler className="w-3 h-3 text-text-muted" />
                           {obs.heightCm} cm
                         </span>
                       )}
                       <button
-                        onClick={() => handleDelete(obs.id)}
+                        onClick={() => void handleDelete(obs.id)}
                         title="Delete observation"
-                        className="p-1.5 rounded-lg text-text-muted hover:text-danger hover:bg-danger/10 transition-colors ml-1"
+                        className="p-1.5 rounded-lg text-text-muted hover:text-danger hover:bg-danger/10 transition-colors ml-1 cursor-pointer"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
@@ -319,4 +370,3 @@ export default function PlantGrowthTrackerPage() {
     </PageTransition>
   );
 }
-

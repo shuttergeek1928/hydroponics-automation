@@ -52,14 +52,6 @@ export const AnimatedCounter: React.FC<AnimatedCounterProps> = ({
     return () => controls.stop();
   }, [value, duration]);
 
-  // Fallback in case of no change or component mount
-  useEffect(() => {
-    if (prevValueRef.current !== value) {
-      prevValueRef.current = value;
-      setDisplayValue(value);
-    }
-  }, [value]);
-
   const formatted = displayValue.toFixed(precision);
 
   return (

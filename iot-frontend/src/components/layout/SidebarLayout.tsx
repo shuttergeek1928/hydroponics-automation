@@ -3,7 +3,6 @@
 import React, { useState } from "react";
 import Sidebar from "./Sidebar";
 import Header from "./Header";
-import PageTransition from "./PageTransition";
 
 interface SidebarLayoutProps {
   children: React.ReactNode;
@@ -30,9 +29,7 @@ export default function SidebarLayout({ children }: SidebarLayoutProps) {
 
         {/* Scrollable Viewport Wrapper */}
         <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 bg-surface pattern-bg">
-          <PageTransition>
-            {children}
-          </PageTransition>
+          {children}
         </main>
       </div>
     </div>

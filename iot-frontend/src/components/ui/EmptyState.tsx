@@ -37,7 +37,7 @@ export const EmptyState: React.FC<EmptyStateProps> = ({
         <Icon size={32} className="stroke-[1.5px] animate-float" />
       </div>
       <h3 className="text-base font-semibold text-gray-800 mb-1">{title}</h3>
-      <p className="text-xs text-gray-405 max-w-sm mb-5 leading-relaxed">
+      <p className="text-xs text-gray-400 max-w-sm mb-5 leading-relaxed">
         {description}
       </p>
       {actionLabel && onAction && (

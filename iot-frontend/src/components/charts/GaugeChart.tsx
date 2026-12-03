@@ -1,8 +1,9 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React from "react";
 import { RadialBarChart, RadialBar, PolarAngleAxis, ResponsiveContainer } from "recharts";
 import { clsx } from "clsx";
+import { useHydrated } from "@/lib/utils";
 
 interface GaugeChartProps {
   value: number; // 0 to 100
@@ -23,11 +24,7 @@ export const GaugeChart: React.FC<GaugeChartProps> = ({
   height = 200,
   className,
 }) => {
-  const [mounted, setMounted] = useState(false);
-
-  useEffect(() => {
-    setMounted(true);
-  }, []);
+  const mounted = useHydrated();
 
   if (!mounted) {
     return (
@@ -98,7 +95,7 @@ export const GaugeChart: React.FC<GaugeChartProps> = ({
           {normalizedValue}
           <span className="text-sm font-semibold text-gray-400 ml-0.5">{unit}</span>
         </span>
-        <span className="text-[10px] font-semibold text-gray-450 uppercase tracking-wider mt-1">
+        <span className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider mt-1">
           {title}
         </span>
       </div>
