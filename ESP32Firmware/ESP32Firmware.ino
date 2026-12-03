@@ -31,8 +31,8 @@
 // ==========================================
 // NETWORK & CONFIGURATION CONSTANTS
 // ==========================================
-const char *ssid = "YOUR_WIFI_SSID";
-const char *password = "YOUR_WIFI_PASSWORD";
+const char *ssid = "Airtel_HEATROW";
+const char *password = "Airtel@123";
 const char *serverURL =
     "http://192.168.200.194:5119/api"; // Replace with your backend host LAN IP!
 const char *deviceId = "ESP32_001";    // NFT, DWC, Drip, or Aeroponics System Node
