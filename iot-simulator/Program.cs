@@ -53,17 +53,17 @@ namespace IoTSimulator
 
                     var formContent = new FormUrlEncodedContent(new[]
                     {
-                        new KeyValuePair<string, string>("DeviceId", deviceId),
-                        new KeyValuePair<string, string>("SensorValue", moisture.ToString()),
-                        new KeyValuePair<string, string>("Temperature", temp.ToString()),
+                        new KeyValuePair<string, string>("device_id", deviceId),
+                        new KeyValuePair<string, string>("sensor_value", moisture.ToString()),
+                        new KeyValuePair<string, string>("temperature", temp.ToString()),
                         new KeyValuePair<string, string>("ph", ph.ToString()),
                         new KeyValuePair<string, string>("tds", tds.ToString()),
                         new KeyValuePair<string, string>("water_level", waterLevel.ToString()),
                         new KeyValuePair<string, string>("dissolved_oxygen", dissolvedOxygen.ToString()),
                         new KeyValuePair<string, string>("ambient_temp", ambientTemp.ToString()),
                         new KeyValuePair<string, string>("humidity", humidity.ToString()),
-                        new KeyValuePair<string, string>("LedState", isLedOn ? "on" : "off"),
-                        new KeyValuePair<string, string>("PumpState", isPumpOn ? "on" : "off")
+                        new KeyValuePair<string, string>("led_state", isLedOn ? "on" : "off"),
+                        new KeyValuePair<string, string>("pump_state", isPumpOn ? "on" : "off")
                     });
 
                     var response = await client.PostAsync($"{baseUrl}/sensor-data", formContent);
@@ -164,10 +164,10 @@ namespace IoTSimulator
             {
                 var formContent = new FormUrlEncodedContent(new[]
                 {
-                    new KeyValuePair<string, string>("DeviceId", deviceId),
-                    new KeyValuePair<string, string>("CommandId", cmd.Id.ToString()),
-                    new KeyValuePair<string, string>("Status", status),
-                    new KeyValuePair<string, string>("Response", resMsg)
+                    new KeyValuePair<string, string>("device_id", deviceId),
+                    new KeyValuePair<string, string>("command_id", cmd.Id.ToString()),
+                    new KeyValuePair<string, string>("status", status),
+                    new KeyValuePair<string, string>("response", resMsg)
                 });
 
                 await client.PostAsync($"{baseUrl}/command-confirmation", formContent);

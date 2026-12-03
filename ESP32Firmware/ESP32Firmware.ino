@@ -28,8 +28,19 @@
 const char *ssid = "Airtel_HEATHROW";
 const char *password = "Airtel@123";
 const char *serverURL =
-    "http://192.168.1.4:5119/api";  // Replace with your backend host LAN IP!
+    "http://192.168.200.194:5119/api";  // Replace with your backend host LAN IP!
 const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
+
+// ==========================================
+// CONNECTED SENSOR FLAGS (set true when physically wired)
+// ==========================================
+#define ENABLE_PH_SENSOR false
+#define ENABLE_TDS_SENSOR true
+#define ENABLE_WATER_TEMP_SENSOR false
+#define ENABLE_WATER_LEVEL_SENSOR false
+#define ENABLE_DO_SENSOR false
+#define ENABLE_AMBIENT_TEMP_SENSOR false
+#define ENABLE_HUMIDITY_SENSOR false
 
 // ==========================================
 // GPIO PIN CONFIGURATION
@@ -37,9 +48,9 @@ const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
 #define STATUS_LED_PIN 2  // Built-in status LED
 #define PUMP_RELAY_PIN 26 // Peristaltic pump control relay
 
-// Analog Sensor Channels
+// Analog Sensor Channels (ADC1 pins only — ADC2 conflicts with Wi-Fi on ESP32)
 #define PIN_PH_PROBE 36    // GPIO 36 (A0 / ADC1_CH0) - Analog pH Probe
-#define PIN_TDS_PROBE 39   // GPIO 39 (A3 / ADC1_CH3) - Analog EC / TDS Probe
+#define PIN_TDS_PROBE 32   // GPIO 32 (A4 / ADC1_CH4) - Gravity Analog TDS Sensor
 #define PIN_WATER_LEVEL 34 // GPIO 34 (A6 / ADC1_CH6) - Water Level Sensor
 #define PIN_DO_PROBE 35    // GPIO 35 (A7 / ADC1_CH7) - Dissolved Oxygen Probe
 
@@ -47,11 +58,23 @@ const char *deviceId = "ESP32_001"; // NFT, DWC, Drip, or Aeroponics System Node
 const float ADC_VOLTAGE_REF = 3.3;
 const int ADC_RESOLUTION = 4095;
 
+// DFRobot Gravity Analog TDS Sensor settings
+const int TDS_SAMPLE_COUNT = 30;               // Samples for median filter
+const unsigned long TDS_SAMPLE_INTERVAL = 40;  // Sampling period (ms)
+const float TDS_FACTOR = 0.5;                  // Standard EC-to-TDS factor
+const float TDS_K_VALUE = 1.0;                 // Calibration factor (adjust with buffer solution)
+const float TDS_DEFAULT_TEMP_C = 25.0;         // Reference temp when water temp sensor is disabled
+
+int tdsSampleBuffer[TDS_SAMPLE_COUNT];
+int tdsSampleIndex = 0;
+int tdsSampleFilled = 0;
+unsigned long lastTdsSampleTime = 0;
+
 // ==========================================
 // TIME & SCHEDULING INTERVALS (non-blocking)
 // ==========================================
 unsigned long lastSensorTime = 0;
-unsigned long sensorInterval = 30000; // Telemetry uploaded every 30 seconds
+unsigned long sensorInterval = 2000; // Telemetry uploaded every 2 seconds
 
 unsigned long lastCommandTime = 0;
 const unsigned long commandInterval = 5000; // Poll commands every 5 seconds
@@ -83,11 +106,18 @@ void setup() {
   digitalWrite(PUMP_RELAY_PIN,
                LOW); // Assumes active-HIGH relay. Change if active-LOW.
 
-  // Configure Analog inputs
-  pinMode(PIN_PH_PROBE, INPUT);
-  pinMode(PIN_TDS_PROBE, INPUT);
-  pinMode(PIN_WATER_LEVEL, INPUT);
-  pinMode(PIN_DO_PROBE, INPUT);
+  // Configure only enabled Analog inputs
+  if (ENABLE_PH_SENSOR)
+    pinMode(PIN_PH_PROBE, INPUT);
+  if (ENABLE_TDS_SENSOR) {
+    pinMode(PIN_TDS_PROBE, INPUT);
+    // Set 11dB attenuation on TDS pin to cover Gravity TDS 0-2.3V output range
+    analogSetPinAttenuation(PIN_TDS_PROBE, ADC_11db);
+  }
+  if (ENABLE_WATER_LEVEL_SENSOR)
+    pinMode(PIN_WATER_LEVEL, INPUT);
+  if (ENABLE_DO_SENSOR)
+    pinMode(PIN_DO_PROBE, INPUT);
 
   // Connect to Wi-Fi
   connectWiFi();
@@ -101,6 +131,13 @@ void loop() {
   checkWiFiConnection();
 
   unsigned long currentMillis = millis();
+
+  // 0. Non-blocking Gravity TDS sensor sampling (every 40ms into median buffer)
+  if (ENABLE_TDS_SENSOR &&
+      currentMillis - lastTdsSampleTime >= TDS_SAMPLE_INTERVAL) {
+    lastTdsSampleTime = currentMillis;
+    sampleTdsSensor();
+  }
 
   // 1. Non-blocking telemetry post loop
   if (currentMillis - lastSensorTime >= sensorInterval) {
@@ -134,23 +171,32 @@ void uploadSensorData() {
   if (WiFi.status() != WL_CONNECTED)
     return;
 
-  // Gather sensor signals and apply calibration offsets
-  float rawPh = readPhSensor();
-  float rawTds = readTdsSensor();
-  float rawWaterTemp = readWaterTempSensor();
-  float rawWaterLevel = readWaterLevelSensor();
-  float rawDO = readDissolvedOxygenSensor();
-  float rawAmbientTemp = readAmbientTempSensor();
-  float rawHumidity = readHumiditySensor();
+  // Gather sensor signals (unconnected/disabled sensors report 0.0)
+  float rawWaterTemp = ENABLE_WATER_TEMP_SENSOR ? readWaterTempSensor() : 0.0;
+  float rawPh = ENABLE_PH_SENSOR ? readPhSensor() : 0.0;
+  // Use 25.0 °C reference for TDS compensation when water temp sensor is disabled
+  float tdsTempC = ENABLE_WATER_TEMP_SENSOR ? rawWaterTemp : TDS_DEFAULT_TEMP_C;
+  float rawTds = ENABLE_TDS_SENSOR ? readTdsSensor(tdsTempC) : 0.0;
+  float rawWaterLevel =
+      ENABLE_WATER_LEVEL_SENSOR ? readWaterLevelSensor() : 0.0;
+  float rawDO = ENABLE_DO_SENSOR ? readDissolvedOxygenSensor() : 0.0;
+  float rawAmbientTemp =
+      ENABLE_AMBIENT_TEMP_SENSOR ? readAmbientTempSensor() : 0.0;
+  float rawHumidity = ENABLE_HUMIDITY_SENSOR ? readHumiditySensor() : 0.0;
 
   Serial.println("\n[TELEMETRY] Gathering local readings:");
-  Serial.printf(" - pH Offset: %.2f\n", rawPh);
-  Serial.printf(" - Nutrients: %.1f ppm\n", rawTds);
-  Serial.printf(" - Water Temperature: %.1f °C\n", rawWaterTemp);
-  Serial.printf(" - Reservoir Level: %.1f %%\n", rawWaterLevel);
-  Serial.printf(" - Dissolved Oxygen: %.2f mg/L\n", rawDO);
-  Serial.printf(" - Greenhouse Ambient: %.1f °C, %.1f %% RH\n", rawAmbientTemp,
-                rawHumidity);
+  Serial.printf(" - pH: %.2f%s\n", rawPh, ENABLE_PH_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Nutrients (TDS): %.1f ppm%s\n", rawTds,
+                ENABLE_TDS_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Water Temperature: %.1f °C%s\n", rawWaterTemp,
+                ENABLE_WATER_TEMP_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Reservoir Level: %.1f %%%s\n", rawWaterLevel,
+                ENABLE_WATER_LEVEL_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Dissolved Oxygen: %.2f mg/L%s\n", rawDO,
+                ENABLE_DO_SENSOR ? "" : " (disabled)");
+  Serial.printf(" - Greenhouse Ambient: %.1f °C%s, %.1f %% RH%s\n",
+                rawAmbientTemp, ENABLE_AMBIENT_TEMP_SENSOR ? "" : " (disabled)",
+                rawHumidity, ENABLE_HUMIDITY_SENSOR ? "" : " (disabled)");
 
   HTTPClient http;
   String postUrl = String(serverURL) + "/sensor-data";
@@ -172,12 +218,15 @@ void uploadSensorData() {
   int httpCode = http.POST(postBody);
 
   if (httpCode > 0) {
-    Serial.printf("[TELEMETRY] Post successful. Status code: %d\n", httpCode);
+    String response = http.getString();
     if (httpCode == HTTP_CODE_OK) {
-      String response = http.getString();
+      Serial.printf("[TELEMETRY] Post successful. Status code: %d\n", httpCode);
       // Backend records data and outputs inline list of pending commands
       // immediately
       parseAndExecuteCommands(response);
+    } else {
+      Serial.printf("[ERROR] Telemetry rejected (HTTP %d): %s\n", httpCode,
+                    response.c_str());
     }
   } else {
     Serial.printf("[ERROR] Telemetry upload failed: %s\n",
@@ -337,22 +386,80 @@ float readPhSensor() {
   return ph;
 }
 
-float readTdsSensor() {
+void sampleTdsSensor() {
   int rawAdc = analogRead(PIN_TDS_PROBE);
-  float voltage = (float)rawAdc * ADC_VOLTAGE_REF / ADC_RESOLUTION;
-  // EC-to-TDS mapping placeholder (e.g. TDS = 500 * EC)
+  // ESP32 ADC1 (11dB) calibration maps raw == 0 to a ~142 mV floor.
+  // Treat raw == 0 (ADC dead zone / dry probe) as 0 mV so dry readings report 0 ppm.
+  int mv = (rawAdc == 0) ? 0 : analogReadMilliVolts(PIN_TDS_PROBE);
+  tdsSampleBuffer[tdsSampleIndex] = mv;
+  tdsSampleIndex = (tdsSampleIndex + 1) % TDS_SAMPLE_COUNT;
+  if (tdsSampleFilled < TDS_SAMPLE_COUNT) {
+    tdsSampleFilled++;
+  }
+}
+
+int getMedianNum(const int bArray[], int iFilterLen) {
+  int bTab[TDS_SAMPLE_COUNT];
+  for (int i = 0; i < iFilterLen; i++) {
+    bTab[i] = bArray[i];
+  }
+
+  for (int j = 0; j < iFilterLen - 1; j++) {
+    for (int i = 0; i < iFilterLen - j - 1; i++) {
+      if (bTab[i] > bTab[i + 1]) {
+        int bTemp = bTab[i];
+        bTab[i] = bTab[i + 1];
+        bTab[i + 1] = bTemp;
+      }
+    }
+  }
+
+  if ((iFilterLen & 1) > 0) {
+    return bTab[(iFilterLen - 1) / 2];
+  } else {
+    return (bTab[iFilterLen / 2] + bTab[iFilterLen / 2 - 1]) / 2;
+  }
+}
+
+float readTdsSensor(float waterTempC) {
+  float averageVoltage = 0.0;
+
+  if (tdsSampleFilled > 0) {
+    int medianMilliVolts = getMedianNum(tdsSampleBuffer, tdsSampleFilled);
+    averageVoltage = medianMilliVolts / 1000.0;
+  } else {
+    int rawAdc = analogRead(PIN_TDS_PROBE);
+    averageVoltage =
+        (rawAdc == 0) ? 0.0 : (analogReadMilliVolts(PIN_TDS_PROBE) / 1000.0);
+  }
+
+  if (averageVoltage <= 0.0) {
+    return 0.0;
+  }
+
+  // Temperature compensation formula (normalized to 25 °C)
+  float compensationCoefficient = 1.0 + 0.02 * (waterTempC - 25.0);
+  if (compensationCoefficient <= 0.0) {
+    compensationCoefficient = 1.0;
+  }
+  float compensationVoltage = averageVoltage / compensationCoefficient;
+
+  // DFRobot Gravity Analog TDS cubic conversion (EC to TDS in ppm)
   float tds =
-      (133.42 * pow(voltage, 3) - 255.86 * pow(voltage, 2) + 857.39 * voltage) *
-      0.5;
+      (133.42 * compensationVoltage * compensationVoltage * compensationVoltage -
+       255.86 * compensationVoltage * compensationVoltage +
+       857.39 * compensationVoltage) *
+      TDS_FACTOR * TDS_K_VALUE;
+
   if (tds < 0.0)
     tds = 0.0;
   return tds; // ppm
 }
 
 float readWaterTempSensor() {
-  // Simulates a DS18B20 digital thermal reading
-  // In real hardware, use OneWire & DallasTemperature libraries
-  return 21.5 + (random(-5, 5) / 10.0);
+  // TODO: Replace with real DS18B20 reading (OneWire & DallasTemperature)
+  // and set ENABLE_WATER_TEMP_SENSOR to true once wired.
+  return 0.0;
 }
 
 float readWaterLevelSensor() {
@@ -376,13 +483,15 @@ float readDissolvedOxygenSensor() {
 }
 
 float readAmbientTempSensor() {
-  // Simulates DHT22 temperature reading
-  return 24.5 + (random(-10, 10) / 10.0);
+  // TODO: Replace with real DHT22 temperature reading
+  // and set ENABLE_AMBIENT_TEMP_SENSOR to true once wired.
+  return 0.0;
 }
 
 float readHumiditySensor() {
-  // Simulates DHT22 relative humidity reading
-  return 60.0 + (random(-20, 20) / 10.0);
+  // TODO: Replace with real DHT22 relative humidity reading
+  // and set ENABLE_HUMIDITY_SENSOR to true once wired.
+  return 0.0;
 }
 
 // ==========================================
