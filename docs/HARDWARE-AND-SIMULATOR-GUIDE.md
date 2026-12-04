@@ -50,7 +50,7 @@ Wire the peristaltic pump on the **Normally Open (`NO`)** relay contact so a pow
 
 ### 2.1 Offline Bench Verification (`ESP32FirmwareSerialMonitor.ino`)
 
-Before connecting to Wi-Fi or the `.NET 10` backend, flash [`ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino`](../ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino) and open the Arduino Serial Monitor at **`115200` baud**:
+Before connecting to Wi-Fi or the `.NET 10` backend, flash [`firmware/ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino`](../firmware/ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino) and open the Arduino Serial Monitor at **`115200` baud**:
 
 - It mirrors the exact `ENABLE_*_SENSOR` flags, `ADC_11db` attenuation, `40 ms` TDS sampling interval, and `30`-sample median filter from `ESP32Firmware.ino`.
 - Every `2 seconds` it prints raw ADC count, calibrated millivolts (`analogReadMilliVolts`), sample buffer fill (`30/30`), and calculated ppm:

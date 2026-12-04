@@ -20,13 +20,10 @@ jobs:
           dotnet-version: '10.0.x'
 
       - name: Restore Dependencies
-        run: dotnet restore iot-backend/IoTBackend.csproj
+        run: dotnet restore HydroponicsAutomation.slnx
 
-      - name: Build Backend
-        run: dotnet build iot-backend/IoTBackend.csproj --configuration Release --no-restore
-
-      - name: Build Simulator
-        run: dotnet build iot-simulator/IoTSimulator.csproj --configuration Release
+      - name: Build Solution (Backend & CLI Simulator)
+        run: dotnet build HydroponicsAutomation.slnx --configuration Release --no-restore
 
   frontend-build:
     name: Build & Lint Next.js Frontend

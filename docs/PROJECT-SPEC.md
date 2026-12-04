@@ -1,7 +1,7 @@
 # Hydroponics Automation System — Technical Specification (v2.0)
 
 > **Document Version:** `2.0.0` (Replaces legacy v1.0 draft)  
-> **Scope:** Authoritative specification of the implemented v2.0 platform (`ESP32Firmware`, `iot-backend`, `iot-frontend`, `iot-simulator`). Enterprise multi-tenant SaaS extensions are specified separately in [docs/ENTERPRISE-SAAS-BLUEPRINT.md](docs/ENTERPRISE-SAAS-BLUEPRINT.md).
+> **Scope:** Authoritative specification of the implemented v2.0 platform (`firmware/`, `iot-backend/`, `iot-frontend/`, `iot-simulator/`). Enterprise multi-tenant SaaS extensions are specified separately in [ENTERPRISE-SAAS-BLUEPRINT.md](ENTERPRISE-SAAS-BLUEPRINT.md).
 
 ---
 
@@ -11,8 +11,8 @@ HydroFlow v2.0 is a real-time Controlled-Environment Agriculture (CEA) monitorin
 
 | Component | Path | Target / Stack | Default Node ID(s) |
 |---|---|---|---|
-| **Production ESP32 Firmware** | `ESP32Firmware/ESP32Firmware.ino` | Arduino C++ (`ESP32 Wrover Kit / DevKitC`), `FIRMWARE_VERSION "2.0.0"` | `ESP32_001` |
-| **Offline Calibration Firmware** | `ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino` | Arduino C++ (`115200` baud Serial Monitor, no Wi-Fi/HTTP) | Bench local |
+| **Production ESP32 Firmware** | `firmware/ESP32Firmware/ESP32Firmware.ino` | Arduino C++ (`ESP32 Wrover Kit / DevKitC`), `FIRMWARE_VERSION "2.0.0"` | `ESP32_001` |
+| **Offline Calibration Firmware** | `firmware/ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino` | Arduino C++ (`115200` baud Serial Monitor, no Wi-Fi/HTTP) | Bench local |
 | **Backend API, Simulator & Workers** | `iot-backend/` | ASP.NET Core 10 (`net10.0`), EF Core 10, SQL Server, SignalR, Swagger | `ESP32_SIM_001` (seeded virtual node) |
 | **Web Dashboard & Hardware Lab** | `iot-frontend/` | Next.js `16.2.10`, React `19.2.4`, TypeScript 5, `@microsoft/signalr` `^11.0.0`, Recharts `^3.9.2` | Multi-node console |
 | **Headless CLI Simulator** | `iot-simulator/Program.cs` | .NET 10 Console App (`net10.0`), `FirmwareVersion = "2.0.0-cli"` | `ESP32_CLI_SIM_001` |

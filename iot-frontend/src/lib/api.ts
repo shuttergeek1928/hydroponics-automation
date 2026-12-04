@@ -21,7 +21,6 @@ import type {
 } from './types';
 import {
   mockDevices,
-  mockSystems,
   mockCommands,
   mockAlerts,
   mockSchedules,
@@ -141,9 +140,6 @@ function initMockDb() {
 
   if (!localStorage.getItem('hydroflow_devices')) {
     localStorage.setItem('hydroflow_devices', JSON.stringify(mockDevices));
-  }
-  if (!localStorage.getItem('hydroflow_systems')) {
-    localStorage.setItem('hydroflow_systems', JSON.stringify(mockSystems));
   }
   if (!localStorage.getItem('hydroflow_commands')) {
     localStorage.setItem('hydroflow_commands', JSON.stringify(mockCommands));

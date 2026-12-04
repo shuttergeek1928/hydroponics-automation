@@ -36,7 +36,7 @@ flowchart TD
 
 ### Core Implemented Capabilities (v2.0)
 
-- **Low-Latency Edge & Simulator Loop:** Physical ESP32 nodes (`ESP32Firmware/ESP32Firmware.ino`) and the CLI simulator (`iot-simulator/Program.cs`) post form-urlencoded telemetry every **2 seconds** (`sensor_interval` configurable `1–3600s`), receive inline pending commands in the `POST /api/sensor-data` response, stagger `GET /api/commands` at **1000 ms** mid-cycle, and immediately flush out-of-band telemetry whenever actuator state (`led_state`, `pump_state`) changes.
+- **Low-Latency Edge & Simulator Loop:** Physical ESP32 nodes (`firmware/ESP32Firmware/ESP32Firmware.ino`) and the CLI simulator (`iot-simulator/Program.cs`) post form-urlencoded telemetry every **2 seconds** (`sensor_interval` configurable `1–3600s`), receive inline pending commands in the `POST /api/sensor-data` response, stagger `GET /api/commands` at **1000 ms** mid-cycle, and immediately flush out-of-band telemetry whenever actuator state (`led_state`, `pump_state`) changes.
 - **Built-In Virtual Hardware Lab (`/simulator`):** `HardwareSimulatorService` runs virtual ESP32 nodes (`ESP32_SIM_001` seeded by default) inside the `.NET 10` host with 12-bit ADC modeling, inverse Gravity TDS cubic voltage solving, closed-loop actuator physics, fault presets (`optimal`, `tds_only`, `nutrient_burn`, `ph_crash`, `low_water`), and ring-buffered serial logs.
 - **Real-Time SignalR Streaming (`/hubs/hydroponics`):** Every telemetry frame, device status transition, alert creation/resolution, command lifecycle update, schedule change, circuit layout edit, and simulator pin change is pushed live to connected Next.js clients via `RealtimeProvider` (`iot-frontend/src/lib/realtime.tsx`).
 - **Background Watchdog & Scheduler:** `DeviceWatchdogService` marks physical nodes offline and raises `connection` alerts after `OfflineTimeoutSeconds` (default `15s`); `ScheduleAutomationService` evaluates `AutomationSchedules` every `15s` and dispatches `led`, `pump_duration` (`1–300s`), or delayed `pump` off commands.
@@ -106,14 +106,14 @@ Environment variables `IOT_BACKEND_URL` and `IOT_DEVICE_ID` are also supported.
    ```powershell
    netsh advfirewall firewall add rule name="ESP32 API Access" dir=in action=allow protocol=TCP localport=5119
    ```
-3. Open `ESP32Firmware/ESP32Firmware.ino` and configure:
+3. Open `firmware/ESP32Firmware/ESP32Firmware.ino` and configure:
    ```cpp
    const char *ssid = "YOUR_WIFI_SSID";
    const char *password = "YOUR_WIFI_PASSWORD";
    const char *serverURL = "http://<YOUR_BACKEND_LAN_IP>:5119/api";
    const char *deviceId = "ESP32_001";
    ```
-4. Set the `ENABLE_*_SENSOR` preprocessor flags to `true` **only** for sensors physically wired to your board (`ENABLE_TDS_SENSOR` is `true` by default). For offline bench testing without Wi-Fi, flash `ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino` at `115200` baud.
+4. Set the `ENABLE_*_SENSOR` preprocessor flags to `true` **only** for sensors physically wired to your board (`ENABLE_TDS_SENSOR` is `true` by default). For offline bench testing without Wi-Fi, flash `firmware/ESP32FirmwareSerialMonitor/ESP32FirmwareSerialMonitor.ino` at `115200` baud.
 
 ---
 
@@ -139,7 +139,7 @@ All analog sensors use **ESP32 ADC1** channels because **ADC2** cannot be used c
 
 | Document | Audience & Focus |
 |---|---|
-| [hydroponics-project-spec.md](hydroponics-project-spec.md) | **v2.0 Technical Specification:** Firmware protocol, complete REST & SignalR contract across all 10 controllers, 6 command types, relay wiring, and SQL Server ER diagram. |
+| [docs/PROJECT-SPEC.md](docs/PROJECT-SPEC.md) | **v2.0 Technical Specification:** Firmware protocol, complete REST & SignalR contract across all 10 controllers, 6 command types, relay wiring, and SQL Server ER diagram. |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | **Staff Architecture Deep Dive:** 4 Mermaid architecture diagrams, end-to-end SignalR sequence flow, command retry state machine, EF Core schema/indexes, background workers, and UTC serialization guarantees. |
 | [docs/AGRONOMY-AND-POLYHOUSE-CEA-GUIDE.md](docs/AGRONOMY-AND-POLYHOUSE-CEA-GUIDE.md) | **CEA & Agronomy Reference:** Polyhouse climate control, VPD & DO saturation physics, $\text{EC}_{25}$/TDS scales, NFT/DWC/Dutch Bucket/Drip/Aeroponics engineering playbooks, and 7-crop phenology matrix. |
 | [docs/ENTERPRISE-SAAS-BLUEPRINT.md](docs/ENTERPRISE-SAAS-BLUEPRINT.md) | **Enterprise Public SaaS Roadmap:** Multi-tenant cloud-to-edge architecture (MQTT v5 mTLS, TimescaleDB + RLS, Redis backplane, signed A/B OTA, multi-part peristaltic dosing, RBAC, and SaaS tiering). |

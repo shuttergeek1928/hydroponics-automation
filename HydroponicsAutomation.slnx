@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/iot-backend/">
+    <Project Path="iot-backend/IoTBackend.csproj" />
+  </Folder>
+  <Folder Name="/iot-simulator/">
+    <Project Path="iot-simulator/IoTSimulator.csproj" />
+  </Folder>
+</Solution>
