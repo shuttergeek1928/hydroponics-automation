@@ -1,8 +1,9 @@
-// src/app/devices/[deviceId]/page.tsx
+// src/app/devices/detail/page.tsx
 "use client";
 
-import React, { use, useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useSearchParams } from "next/navigation";
 import {
   ArrowLeft,
   Cpu,
@@ -78,12 +79,9 @@ function mergeCommandsNewestFirst(
   );
 }
 
-export default function DeviceDetailPage({
-  params,
-}: {
-  params: Promise<{ deviceId: string }>;
-}) {
-  const { deviceId } = use(params);
+function DeviceDetailContent() {
+  const searchParams = useSearchParams();
+  const deviceId = searchParams.get("id") || "";
   const { devices, refreshAll } = useRealtime();
   const { showToast } = useToast();
 
@@ -757,5 +755,17 @@ export default function DeviceDetailPage({
         )}
       </div>
     </PageTransition>
+  );
+}
+
+export default function DeviceDetailPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="p-8 text-sm text-text-muted">Loading device dashboard…</div>
+      }
+    >
+      <DeviceDetailContent />
+    </Suspense>
   );
 }

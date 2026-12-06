@@ -581,7 +581,7 @@ export default function DashboardHome() {
                               })}
                         </span>
                         <Link
-                          href={`/devices/${device.deviceId}`}
+                          href={`/devices/detail?id=${encodeURIComponent(device.deviceId)}`}
                           className="text-xs font-semibold text-primary hover:text-primary-dark"
                         >
                           Device Dashboard →

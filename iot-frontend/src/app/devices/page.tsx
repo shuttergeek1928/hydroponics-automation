@@ -475,7 +475,7 @@ export default function DevicesPage() {
 
                 <div className="flex items-center gap-2 mt-auto">
                   <Link
-                    href={`/devices/${device.deviceId}`}
+                    href={`/devices/detail?id=${encodeURIComponent(device.deviceId)}`}
                     className="flex-1 text-center py-2.5 rounded-xl text-xs font-bold text-primary bg-primary-light hover:bg-primary hover:text-white transition-all flex items-center justify-center gap-1.5"
                   >
                     Manage Controller

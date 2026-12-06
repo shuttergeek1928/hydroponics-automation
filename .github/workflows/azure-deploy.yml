@@ -1,0 +1,52 @@
+name: Deploy Unified App to Azure App Service
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main ]
+
+env:
+  AZURE_WEBAPP_NAME: ${{ vars.AZURE_WEBAPP_NAME }}
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    if: ${{ vars.AZURE_WEBAPP_NAME != '' }}
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: iot-frontend/package-lock.json
+
+      - name: Build Next.js Static Export
+        working-directory: iot-frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: Copy Static UI into Backend wwwroot
+        run: |
+          rm -rf iot-backend/wwwroot
+          mkdir -p iot-backend/wwwroot
+          cp -r iot-frontend/out/* iot-backend/wwwroot/
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Publish Unified .NET 10 App
+        run: dotnet publish iot-backend/IoTBackend.csproj -c Release -o publish
+
+      - name: Deploy to Azure App Service
+        uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          publish-profile: ${{ secrets.AZURE_WEBAPP_PUBLISH_PROFILE }}
+          package: publish
