@@ -1,4 +1,13 @@
+using System;
+using System.Globalization;
+using System.Linq;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using IoTBackend.Data;
 using IoTBackend.DTOs;
 using IoTBackend.Services;
 
@@ -9,101 +18,186 @@ namespace IoTBackend.Controllers
     public class HardwareController : ControllerBase
     {
         private readonly IDeviceService _deviceService;
+        private readonly IoTDbContext _context;
+        private readonly IRealtimeBroadcaster _broadcaster;
 
-        public HardwareController(IDeviceService deviceService)
+        public HardwareController(
+            IDeviceService deviceService,
+            IoTDbContext context,
+            IRealtimeBroadcaster broadcaster)
         {
             _deviceService = deviceService;
+            _context = context;
+            _broadcaster = broadcaster;
         }
 
         [HttpPost("sensor-data")]
-        public async Task<IActionResult> PostSensorData()
+        public async Task<IActionResult> PostSensorData(CancellationToken ct)
         {
-            var dto = await ReadAsync<SensorDataDto>(MapSensor);
-            if (string.IsNullOrEmpty(dto.DeviceId)) return BadRequest("device_id is required");
-            var commands = await _deviceService.RecordSensorDataAsync(dto);
+            SensorDataDto? dto;
+            try
+            {
+                dto = await BindSensorDataAsync(ct);
+            }
+            catch (JsonException ex)
+            {
+                return BadRequest(new { message = $"Invalid JSON payload: {ex.Message}" });
+            }
+
+            if (dto == null || string.IsNullOrWhiteSpace(dto.DeviceId))
+            {
+                return BadRequest(new { message = "device_id is required" });
+            }
+
+            var callerIp = HttpContext.Connection.RemoteIpAddress?.ToString();
+            var commands = await _deviceService.RecordSensorDataAsync(dto, callerIp, isSimulated: false, ct);
             return Ok(commands);
         }
 
         [HttpGet("commands")]
-        public async Task<IActionResult> GetCommands([FromQuery] string device_id)
+        public async Task<IActionResult> GetCommands([FromQuery] string? device_id, CancellationToken ct)
         {
-            if (string.IsNullOrEmpty(device_id)) return BadRequest("device_id is required");
-            var commands = await _deviceService.GetPendingCommandsAsync(device_id);
+            if (string.IsNullOrWhiteSpace(device_id))
+            {
+                return BadRequest(new { message = "device_id query parameter is required" });
+            }
+
+            var commands = await _deviceService.GetPendingCommandsAsync(device_id, ct);
             if (commands.Count == 0) return NoContent();
             return Ok(commands);
         }
 
         [HttpPost("command-confirmation")]
-        public async Task<IActionResult> ConfirmCommand()
+        public async Task<IActionResult> ConfirmCommand(CancellationToken ct)
         {
-            var dto = await ReadAsync<CommandConfirmationDto>(MapConfirmation);
-            if (string.IsNullOrEmpty(dto.DeviceId) || dto.CommandId <= 0) return BadRequest("Invalid confirmation");
-            await _deviceService.ConfirmCommandAsync(dto);
+            CommandConfirmationDto? dto;
+            try
+            {
+                dto = await BindCommandConfirmationAsync(ct);
+            }
+            catch (JsonException ex)
+            {
+                return BadRequest(new { message = $"Invalid JSON payload: {ex.Message}" });
+            }
+
+            if (dto == null || string.IsNullOrWhiteSpace(dto.DeviceId) || dto.CommandId <= 0)
+            {
+                return BadRequest(new { message = "Invalid confirmation payload" });
+            }
+
+            bool updated = await _deviceService.ConfirmCommandAsync(dto, ct);
+            if (!updated)
+            {
+                return NotFound(new { message = $"Command {dto.CommandId} for device '{dto.DeviceId}' not found." });
+            }
+
             return Ok();
         }
 
-        // Accepts form fields (snake_case or PascalCase, case-insensitive) or a JSON body
-        private async Task<T> ReadAsync<T>(Func<Func<string[], string>, T> map) where T : new()
+        [HttpGet("commands/queue")]
+        public async Task<IActionResult> GetCommandQueue(CancellationToken ct)
+        {
+            var queued = await _context.DeviceCommands
+                .AsNoTracking()
+                .OrderByDescending(c => c.CreatedAt)
+                .Take(50)
+                .ToListAsync(ct);
+
+            return Ok(queued);
+        }
+
+        [HttpDelete("commands/queue")]
+        public async Task<IActionResult> ClearCommandQueue(CancellationToken ct)
+        {
+            var active = await _context.DeviceCommands
+                .Where(c => c.Status == "Pending" || c.Status == "Sent")
+                .ToListAsync(ct);
+
+            var history = await _context.DeviceCommands
+                .Where(c => c.Status == "Executed" || c.Status == "Failed")
+                .ToListAsync(ct);
+
+            if (active.Count > 0)
+            {
+                var now = DateTime.UtcNow;
+                foreach (var cmd in active)
+                {
+                    cmd.Status = "Failed";
+                    cmd.ExecutedAt = now;
+                    cmd.Response = "Cleared from queue by operator";
+                }
+            }
+
+            if (history.Count > 0)
+            {
+                _context.DeviceCommands.RemoveRange(history);
+            }
+
+            if (active.Count > 0 || history.Count > 0)
+            {
+                await _context.SaveChangesAsync(ct);
+
+                foreach (var cmd in active)
+                {
+                    await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
+                }
+            }
+
+            return Ok(new { cleared = active.Count, removedHistory = history.Count });
+        }
+
+        private async Task<SensorDataDto?> BindSensorDataAsync(CancellationToken ct)
         {
             if (Request.HasFormContentType)
             {
-                var form = await Request.ReadFormAsync();
-                return map(keys =>
+                var form = await Request.ReadFormAsync(ct);
+                return new SensorDataDto
                 {
-                    foreach (var k in keys)
-                    {
-                        var match = form.Keys.FirstOrDefault(f => Norm(f) == Norm(k));
-                        if (match != null) return form[match].ToString();
-                    }
-                    return string.Empty;
-                });
+                    DeviceId = form["device_id"].ToString(),
+                    DeviceName = NullIfEmpty(form["device_name"]),
+                    SensorValue = ParseFloat(form["sensor_value"]),
+                    Temperature = ParseFloat(form["temperature"]),
+                    Ph = ParseFloat(form["ph"]),
+                    Tds = ParseFloat(form["tds"]),
+                    WaterLevel = ParseFloat(form["water_level"]),
+                    DissolvedOxygen = ParseFloat(form["dissolved_oxygen"]),
+                    AmbientTemp = ParseFloat(form["ambient_temp"]),
+                    Humidity = ParseFloat(form["humidity"]),
+                    LedState = form["led_state"].ToString(),
+                    PumpState = form["pump_state"].ToString(),
+                    ActiveSensors = NullIfEmpty(form["active_sensors"]),
+                    System = NullIfEmpty(form["system"]),
+                    FirmwareVersion = NullIfEmpty(form["firmware_version"]),
+                    MacAddress = NullIfEmpty(form["mac_address"]),
+                    IpAddress = NullIfEmpty(form["ip_address"])
+                };
             }
-            try
-            {
-                var doc = await System.Text.Json.JsonDocument.ParseAsync(Request.Body);
-                return map(keys =>
-                {
-                    foreach (var k in keys)
-                        foreach (var prop in doc.RootElement.EnumerateObject())
-                            if (Norm(prop.Name) == Norm(k))
-                                return prop.Value.ValueKind == System.Text.Json.JsonValueKind.String
-                                    ? prop.Value.GetString() ?? string.Empty
-                                    : prop.Value.ToString();
-                    return string.Empty;
-                });
-            }
-            catch (Exception)
-            {
-                return new T();
-            }
+
+            return await Request.ReadFromJsonAsync<SensorDataDto>(cancellationToken: ct);
         }
 
-        private static string Norm(string s) => s.Replace("_", "").ToLowerInvariant();
-
-        private static float F(string v) =>
-            float.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var r) ? r : 0f;
-
-        private static SensorDataDto MapSensor(Func<string[], string> g) => new()
+        private async Task<CommandConfirmationDto?> BindCommandConfirmationAsync(CancellationToken ct)
         {
-            DeviceId = g(new[] { "device_id" }),
-            SensorValue = F(g(new[] { "sensor_value" })),
-            Temperature = F(g(new[] { "temperature" })),
-            Ph = F(g(new[] { "ph" })),
-            Tds = F(g(new[] { "tds" })),
-            WaterLevel = F(g(new[] { "water_level" })),
-            DissolvedOxygen = F(g(new[] { "dissolved_oxygen" })),
-            AmbientTemp = F(g(new[] { "ambient_temp" })),
-            Humidity = F(g(new[] { "humidity" })),
-            LedState = g(new[] { "led_state" }),
-            PumpState = g(new[] { "pump_state" })
-        };
+            if (Request.HasFormContentType)
+            {
+                var form = await Request.ReadFormAsync(ct);
+                int.TryParse(form["command_id"].ToString(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int cmdId);
+                return new CommandConfirmationDto
+                {
+                    DeviceId = form["device_id"].ToString(),
+                    CommandId = cmdId,
+                    Status = form["status"].ToString(),
+                    Response = form["response"].ToString()
+                };
+            }
 
-        private static CommandConfirmationDto MapConfirmation(Func<string[], string> g) => new()
-        {
-            DeviceId = g(new[] { "device_id" }),
-            CommandId = int.TryParse(g(new[] { "command_id" }), out var id) ? id : 0,
-            Status = g(new[] { "status" }),
-            Response = g(new[] { "response" })
-        };
+            return await Request.ReadFromJsonAsync<CommandConfirmationDto>(cancellationToken: ct);
+        }
+
+        private static float ParseFloat(string? raw)
+            => float.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out float v) ? v : 0f;
+
+        private static string? NullIfEmpty(string? raw)
+            => string.IsNullOrWhiteSpace(raw) ? null : raw.Trim();
     }
 }

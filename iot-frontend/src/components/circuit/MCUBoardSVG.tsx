@@ -8,6 +8,7 @@ interface MCUBoardSVGProps {
   componentId: string;
   type: 'esp32' | 'esp8266';
   name: string;
+  isOnline?: boolean;
   activeTerminalId?: string | null;
   onTerminalClick?: (terminal: TerminalPin) => void;
   onDelete?: () => void;
@@ -24,7 +25,7 @@ export function generateMcuTerminals(componentId: string, type: 'esp32' | 'esp82
   const startX = 50;
 
   const esp32Top: PinSpec[] = [
-    { idSuffix: 'en', name: 'EN', type: 'vcc' },
+    { idSuffix: 'en', name: 'EN', type: 'control' },
     { idSuffix: 'g36', name: 'VP (36)', type: 'gpio' },
     { idSuffix: 'g39', name: 'VN (39)', type: 'gpio' },
     { idSuffix: 'g34', name: 'G34', type: 'gpio' },
@@ -71,8 +72,8 @@ export function generateMcuTerminals(componentId: string, type: 'esp32' | 'esp82
     { idSuffix: 'clk', name: 'CLK', type: 'gpio' },
     { idSuffix: 'gnd1', name: 'GND', type: 'gnd' },
     { idSuffix: '3v3_1', name: '3V3', type: 'vcc' },
-    { idSuffix: 'en', name: 'EN', type: 'vcc' },
-    { idSuffix: 'rst', name: 'RST', type: 'vcc' },
+    { idSuffix: 'en', name: 'EN', type: 'control' },
+    { idSuffix: 'rst', name: 'RST', type: 'control' },
     { idSuffix: 'gnd2', name: 'GND', type: 'gnd' },
     { idSuffix: 'vin', name: 'VIN (5V)', type: 'vcc' },
   ];
@@ -129,6 +130,7 @@ export default function MCUBoardSVG({
   componentId,
   type,
   name,
+  isOnline = true,
   activeTerminalId,
   onTerminalClick,
   onDelete,
@@ -178,7 +180,13 @@ export default function MCUBoardSVG({
         </text>
 
         {/* Status LED PWR */}
-        <circle cx="60" cy="35" r="4" fill="#22c55e" className="animate-pulse" />
+        <circle
+          cx="60"
+          cy="35"
+          r="4"
+          fill={isOnline ? '#22c55e' : '#ef4444'}
+          className={isOnline ? 'animate-pulse' : ''}
+        />
         <text x="70" y="38" fill="#94a3b8" fontSize="9" fontFamily="monospace" fontWeight="bold">PWR</text>
 
         {/* Render 30 Metallic DIP Pins */}
@@ -196,8 +204,18 @@ export default function MCUBoardSVG({
                 width="14"
                 height="14"
                 rx="3"
-                fill={isActive ? '#38bdf8' : term.type === 'vcc' ? '#ef4444' : term.type === 'gnd' ? '#334155' : '#0284c7'}
-                stroke={isActive ? '#ffffff' : '#090d16'}
+                fill={
+                  isActive
+                    ? '#38bdf8'
+                    : term.type === 'vcc'
+                    ? '#ef4444'
+                    : term.type === 'gnd'
+                    ? '#334155'
+                    : term.type === 'control'
+                    ? '#78350f'
+                    : '#0284c7'
+                }
+                stroke={isActive ? '#ffffff' : term.type === 'control' ? '#f59e0b' : '#090d16'}
                 strokeWidth="2"
               />
 
@@ -205,7 +223,17 @@ export default function MCUBoardSVG({
               <text
                 x={term.relPos.x}
                 y={textY}
-                fill={isActive ? '#ffffff' : term.type === 'vcc' ? '#f87171' : term.type === 'gnd' ? '#94a3b8' : '#38bdf8'}
+                fill={
+                  isActive
+                    ? '#ffffff'
+                    : term.type === 'vcc'
+                    ? '#f87171'
+                    : term.type === 'gnd'
+                    ? '#94a3b8'
+                    : term.type === 'control'
+                    ? '#fbbf24'
+                    : '#38bdf8'
+                }
                 fontSize="10"
                 fontFamily="monospace"
                 fontWeight="bold"

@@ -1,67 +1,86 @@
+using System;
+using System.Threading;
+using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
-using System.Collections.Concurrent;
-using System.Text.Json;
+using Microsoft.EntityFrameworkCore;
+using IoTBackend.Data;
+using IoTBackend.DTOs;
+using IoTBackend.Models;
+using IoTBackend.Services;
 
 namespace IoTBackend.Controllers
 {
-    public class CircuitLayoutDto
-    {
-        public string DeviceId { get; set; } = string.Empty;
-        public string ComponentsJson { get; set; } = string.Empty;
-        public string WiresJson { get; set; } = string.Empty;
-        public DateTime UpdatedAt { get; set; } = DateTime.UtcNow;
-    }
-
     [ApiController]
     [Route("api/[controller]")]
     public class CircuitController : ControllerBase
     {
-        // Layouts are persisted to a JSON file so they survive restarts (no schema migration needed)
-        private static readonly object _fileLock = new();
-        private static readonly string _storePath = Path.Combine(AppContext.BaseDirectory, "App_Data", "circuit-layouts.json");
-        private static readonly ConcurrentDictionary<string, CircuitLayoutDto> _circuitStore = Load();
+        private readonly IoTDbContext _context;
+        private readonly IRealtimeBroadcaster _broadcaster;
 
-        private static ConcurrentDictionary<string, CircuitLayoutDto> Load()
+        public CircuitController(IoTDbContext context, IRealtimeBroadcaster broadcaster)
         {
-            try
-            {
-                if (System.IO.File.Exists(_storePath))
-                {
-                    var data = JsonSerializer.Deserialize<Dictionary<string, CircuitLayoutDto>>(System.IO.File.ReadAllText(_storePath));
-                    if (data != null) return new ConcurrentDictionary<string, CircuitLayoutDto>(data);
-                }
-            }
-            catch (Exception) { }
-            return new ConcurrentDictionary<string, CircuitLayoutDto>();
-        }
-
-        private static void Persist()
-        {
-            lock (_fileLock)
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(_storePath)!);
-                System.IO.File.WriteAllText(_storePath, JsonSerializer.Serialize(_circuitStore));
-            }
+            _context = context;
+            _broadcaster = broadcaster;
         }
 
         [HttpGet("{deviceId}")]
-        public IActionResult GetCircuitLayout(string deviceId)
+        public async Task<IActionResult> GetCircuitLayout(string deviceId, CancellationToken ct)
         {
-            if (_circuitStore.TryGetValue(deviceId, out var layout))
+            var layout = await _context.CircuitLayouts
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.DeviceId == deviceId, ct);
+
+            if (layout == null)
             {
-                return Ok(layout);
+                return NotFound(new { message = $"No circuit layout saved for device '{deviceId}'." });
             }
-            return NotFound(new { message = $"No circuit layout saved for device '{deviceId}'." });
+
+            return Ok(new CircuitLayoutDto
+            {
+                DeviceId = layout.DeviceId,
+                ComponentsJson = layout.ComponentsJson,
+                WiresJson = layout.WiresJson,
+                UpdatedAt = layout.UpdatedAt
+            });
         }
 
         [HttpPost("{deviceId}")]
-        public IActionResult SaveCircuitLayout(string deviceId, [FromBody] CircuitLayoutDto dto)
+        public async Task<IActionResult> SaveCircuitLayout(string deviceId, [FromBody] CircuitLayoutDto dto, CancellationToken ct)
         {
-            dto.DeviceId = deviceId;
-            dto.UpdatedAt = DateTime.UtcNow;
-            _circuitStore[deviceId] = dto;
-            Persist();
-            return Ok(dto);
+            var now = DateTime.UtcNow;
+            var existing = await _context.CircuitLayouts
+                .FirstOrDefaultAsync(c => c.DeviceId == deviceId, ct);
+
+            if (existing == null)
+            {
+                existing = new CircuitLayout
+                {
+                    DeviceId = deviceId,
+                    ComponentsJson = dto.ComponentsJson ?? "[]",
+                    WiresJson = dto.WiresJson ?? "[]",
+                    UpdatedAt = now
+                };
+                _context.CircuitLayouts.Add(existing);
+            }
+            else
+            {
+                existing.ComponentsJson = dto.ComponentsJson ?? "[]";
+                existing.WiresJson = dto.WiresJson ?? "[]";
+                existing.UpdatedAt = now;
+            }
+
+            await _context.SaveChangesAsync(ct);
+
+            var result = new CircuitLayoutDto
+            {
+                DeviceId = existing.DeviceId,
+                ComponentsJson = existing.ComponentsJson,
+                WiresJson = existing.WiresJson,
+                UpdatedAt = existing.UpdatedAt
+            };
+
+            await _broadcaster.BroadcastCircuitUpdatedAsync(result, ct);
+            return Ok(result);
         }
     }
 }

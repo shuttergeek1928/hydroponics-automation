@@ -1,7 +1,7 @@
 // src/app/page.tsx
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useMemo, useState } from "react";
 import Link from "next/link";
 import { motion } from "framer-motion";
 import {
@@ -11,120 +11,167 @@ import {
   Droplet,
   FlaskConical,
   Gauge,
-  HelpCircle,
   Lightbulb,
   Play,
   RefreshCw,
   Sun,
   Thermometer,
   Waves,
-  Wind
+  Wind,
 } from "lucide-react";
-import { api, Device, AlertLog, SensorReading } from "@/lib/api";
-import PageTransition from "@/components/PageTransition";
+import { api } from "@/lib/api";
+import { useRealtime } from "@/lib/realtime";
 import { useToast } from "@/components/ui/Toast";
+import { calculateVpd, tdsToEc } from "@/lib/agronomy";
+import { formatRelativeTime, isSensorEnabled } from "@/lib/utils";
+import PageTransition from "@/components/PageTransition";
 
 export default function DashboardHome() {
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [alerts, setAlerts] = useState<AlertLog[]>([]);
-  const [loading, setLoading] = useState(true);
+  const {
+    devices,
+    alerts: allAlerts,
+    settings,
+    loading,
+    refreshAll,
+    connectionStatus,
+    lastEventAt,
+  } = useRealtime();
+  const { showToast } = useToast();
   const [quickActionLoading, setQuickActionLoading] = useState<string | null>(null);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  const { toast } = useToast();
+  const [refreshing, setRefreshing] = useState(false);
 
-  const fetchData = async () => {
+  const unresolvedAlerts = useMemo(
+    () => allAlerts.filter((a) => !a.resolved),
+    [allAlerts]
+  );
+  const alerts = useMemo(() => unresolvedAlerts.slice(0, 4), [unresolvedAlerts]);
+
+  const handleManualRefresh = async () => {
+    setRefreshing(true);
     try {
-      const devList = await api.getDevices();
-      setDevices(devList);
-      const alertList = await api.fetchAlerts();
-      setAlerts(alertList.filter(a => !a.resolved));
-      setLoadError(null);
-    } catch (err) {
-      console.error("Error loading dashboard data", err);
-      setLoadError(err instanceof Error ? err.message : "Failed to load dashboard data");
+      await refreshAll();
+      showToast("Telemetry synchronized", "success");
+    } catch {
+      showToast("Failed to synchronize telemetry", "error");
     } finally {
-      setLoading(false);
+      setRefreshing(false);
     }
   };
 
-  useEffect(() => {
-    fetchData();
-    const interval = setInterval(fetchData, 5000);
-    return () => clearInterval(interval);
-  }, []);
-
-  const handleQuickAction = async (actionId: string, commandType: "led" | "pump" | "restart" | "pump_duration", value: string) => {
+  const handleQuickAction = async (
+    actionId: string,
+    commandType: "led" | "pump" | "restart" | "pump_duration",
+    value: string
+  ) => {
     setQuickActionLoading(actionId);
     try {
-      const onlineDevices = devices.filter(d => d.isOnline);
-      if (onlineDevices.length === 0) {
-        toast("No online devices found to execute commands.", "error");
+      const online = devices.filter((d) => d.isOnline);
+      if (online.length === 0) {
+        showToast("No online devices found to execute commands.", "warning");
         return;
       }
-      
-      // Send command to all online devices
-      const results = await Promise.all(
-        onlineDevices.map(d => api.queueCommand(d.deviceId, commandType, value))
-      );
-      const failed = results.filter(r => r.status === "Failed").length;
 
-      await fetchData();
-      if (failed > 0) {
-        toast(`${actionId}: ${failed} of ${results.length} devices failed to accept the command.`, "error");
-      } else {
-        toast(`${actionId} queued for ${results.length} device${results.length === 1 ? "" : "s"}.`, "success");
-      }
+      await Promise.all(
+        online.map((d) => api.queueCommand(d.deviceId, commandType, value))
+      );
+
+      await refreshAll();
+      showToast(`Broadcast queued to ${online.length} online controller(s)`, "success");
     } catch (err) {
       console.error(err);
-      toast(err instanceof Error ? err.message : "Failed to execute quick action.", "error");
+      showToast("Failed to execute quick broadcast command.", "error");
     } finally {
       setQuickActionLoading(null);
     }
   };
 
-  // Calculations
-  const onlineDevices = devices.filter(d => d.isOnline);
-  const offlineDevices = devices.filter(d => !d.isOnline);
-  const systemHealth =
-    alerts.some(a => a.severity === "critical")
-      ? "critical"
-      : alerts.length > 0 || (devices.length > 0 && onlineDevices.length === 0)
-      ? "warning"
-      : "healthy";
+  const onlineDevices = useMemo(
+    () => devices.filter((d) => d.isOnline),
+    [devices]
+  );
 
-  // Compute average sensor values across online devices
-  const getLatestAverages = () => {
+  const systemHealth = unresolvedAlerts.some((a) => a.severity === "critical")
+    ? "critical"
+    : unresolvedAlerts.length > 0
+    ? "warning"
+    : "healthy";
+
+  // Compute average sensor values across online devices respecting activeSensors
+  const averages = useMemo(() => {
     if (onlineDevices.length === 0) return null;
-    
-    let sumTemp = 0, sumPh = 0, sumTds = 0, sumWater = 0, sumDO = 0, sumHum = 0;
-    let count = 0;
 
-    onlineDevices.forEach(d => {
+    const buckets = {
+      temp: [] as number[],
+      ph: [] as number[],
+      tds: [] as number[],
+      waterLevel: [] as number[],
+      do: [] as number[],
+      humidity: [] as number[],
+      ambientTemp: [] as number[],
+    };
+
+    for (const d of onlineDevices) {
       const latest = d.sensorReadings?.[0];
-      if (latest) {
-        sumTemp += latest.temperature;
-        sumPh += latest.ph;
-        sumTds += latest.tds;
-        sumWater += latest.waterLevel;
-        sumDO += latest.dissolvedOxygen;
-        sumHum += latest.humidity;
-        count++;
-      }
-    });
+      if (!latest) continue;
+      const active = d.activeSensors ?? latest.activeSensors;
 
-    if (count === 0) return null;
+      if (isSensorEnabled(active, "temperature") && Number.isFinite(latest.temperature)) {
+        buckets.temp.push(latest.temperature);
+      }
+      if (isSensorEnabled(active, "ph") && Number.isFinite(latest.ph)) {
+        buckets.ph.push(latest.ph);
+      }
+      if (isSensorEnabled(active, "tds") && Number.isFinite(latest.tds)) {
+        buckets.tds.push(latest.tds);
+      }
+      if (isSensorEnabled(active, "waterLevel") && Number.isFinite(latest.waterLevel)) {
+        buckets.waterLevel.push(latest.waterLevel);
+      }
+      if (isSensorEnabled(active, "dissolvedOxygen") && Number.isFinite(latest.dissolvedOxygen)) {
+        buckets.do.push(latest.dissolvedOxygen);
+      }
+      if (isSensorEnabled(active, "humidity") && Number.isFinite(latest.humidity)) {
+        buckets.humidity.push(latest.humidity);
+      }
+      if (isSensorEnabled(active, "ambientTemp") && Number.isFinite(latest.ambientTemp)) {
+        buckets.ambientTemp.push(latest.ambientTemp);
+      }
+    }
+
+    const avg = (arr: number[]) =>
+      arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : null;
 
     return {
-      temp: sumTemp / count,
-      ph: sumPh / count,
-      tds: sumTds / count,
-      waterLevel: sumWater / count,
-      do: sumDO / count,
-      humidity: sumHum / count
+      temp: avg(buckets.temp),
+      ph: avg(buckets.ph),
+      tds: avg(buckets.tds),
+      waterLevel: avg(buckets.waterLevel),
+      do: avg(buckets.do),
+      humidity: avg(buckets.humidity),
+      ambientTemp: avg(buckets.ambientTemp),
     };
-  };
+  }, [onlineDevices]);
 
-  const averages = getLatestAverages();
+  const vpdInfo = useMemo(() => {
+    if (
+      averages?.ambientTemp === null ||
+      averages?.ambientTemp === undefined ||
+      averages?.humidity === null ||
+      averages?.humidity === undefined
+    ) {
+      return null;
+    }
+    return calculateVpd(averages.ambientTemp, averages.humidity);
+  }, [averages]);
+
+  const statusText =
+    connectionStatus === "connected"
+      ? "SignalR Live"
+      : connectionStatus === "mock"
+      ? "Mock Telemetry (2s)"
+      : connectionStatus === "reconnecting" || connectionStatus === "connecting"
+      ? "Reconnecting..."
+      : "Offline Fallback (10s)";
 
   return (
     <PageTransition>
@@ -132,33 +179,50 @@ export default function DashboardHome() {
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
         <div>
           <h1 className="text-3xl font-bold tracking-tight text-text">Dashboard</h1>
-          <p className="text-text-muted mt-1">Real-time macro-level metrics and system health indicators.</p>
+          <p className="text-text-muted mt-1">
+            Real-time macro-level metrics and system health indicators.
+          </p>
         </div>
         <div className="flex items-center gap-3">
           <button
-            onClick={fetchData}
+            onClick={handleManualRefresh}
+            disabled={refreshing}
             className="btn-secondary text-xs h-10 px-4 flex items-center gap-2"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${loading || refreshing ? "animate-spin" : ""}`}
+            />
             Refresh
           </button>
-          <div className="text-xs font-semibold text-text-muted bg-white border border-border px-3 py-2 rounded-xl shadow-xs">
-            Refreshes every 5s
+          <div className="text-xs font-semibold text-text-muted bg-white border border-border px-3 py-2 rounded-xl shadow-xs flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                connectionStatus === "connected"
+                  ? "bg-primary animate-pulse"
+                  : connectionStatus === "mock"
+                  ? "bg-info animate-pulse"
+                  : connectionStatus === "disconnected"
+                  ? "bg-danger"
+                  : "bg-warning animate-pulse"
+              }`}
+            />
+            <span>{statusText}</span>
+            {lastEventAt && (
+              <span className="hidden sm:inline text-[10px] font-mono opacity-75">
+                • {new Date(lastEventAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+              </span>
+            )}
           </div>
         </div>
       </div>
-
-      {loadError && (
-        <div className="mb-6 rounded-xl border border-danger/20 bg-rose-50 px-4 py-3 text-xs font-semibold text-danger">
-          {loadError}
-        </div>
-      )}
 
       {loading && devices.length === 0 ? (
         <div className="flex-1 flex items-center justify-center min-h-[300px]">
           <div className="text-center">
             <RefreshCw className="w-8 h-8 text-primary animate-spin mx-auto mb-4" />
-            <p className="text-text-muted font-medium animate-pulse">Syncing hydroponic telemetry data...</p>
+            <p className="text-text-muted font-medium animate-pulse">
+              Syncing hydroponic telemetry data...
+            </p>
           </div>
         </div>
       ) : (
@@ -176,13 +240,15 @@ export default function DashboardHome() {
             }`}
           >
             <div className="flex items-start gap-4">
-              <div className={`p-3 rounded-xl ${
-                systemHealth === "critical"
-                  ? "bg-danger/10 text-danger"
-                  : systemHealth === "warning"
-                  ? "bg-warning/10 text-warning"
-                  : "bg-primary/10 text-primary"
-              }`}>
+              <div
+                className={`p-3 rounded-xl ${
+                  systemHealth === "critical"
+                    ? "bg-danger/10 text-danger"
+                    : systemHealth === "warning"
+                    ? "bg-warning/10 text-warning"
+                    : "bg-primary/10 text-primary"
+                }`}
+              >
                 <Activity className="w-6 h-6" />
               </div>
               <div>
@@ -233,13 +299,17 @@ export default function DashboardHome() {
                     <Thermometer className="w-4 h-4" />
                   </div>
                   <span className="text-[10px] font-bold text-orange-600 bg-orange-50 px-2 py-0.5 rounded-full border border-orange-100">
-                    18-24°C
+                    {settings.tempMin}-{settings.tempMax}°C
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">Water Temp</span>
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    Water Temp
+                  </span>
                   <span className="text-2xl font-bold text-text">
-                    {averages ? `${averages.temp.toFixed(1)}°C` : "--"}
+                    {averages?.temp !== null && averages?.temp !== undefined
+                      ? `${averages.temp.toFixed(1)}°C`
+                      : "--"}
                   </span>
                 </div>
               </div>
@@ -251,13 +321,17 @@ export default function DashboardHome() {
                     <FlaskConical className="w-4 h-4" />
                   </div>
                   <span className="text-[10px] font-bold text-primary bg-primary-light px-2 py-0.5 rounded-full border border-primary/20">
-                    5.5-6.5
+                    {settings.phMin}-{settings.phMax}
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">pH Balance</span>
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    pH Balance
+                  </span>
                   <span className="text-2xl font-bold text-text">
-                    {averages ? averages.ph.toFixed(2) : "--"}
+                    {averages?.ph !== null && averages?.ph !== undefined
+                      ? averages.ph.toFixed(2)
+                      : "--"}
                   </span>
                 </div>
               </div>
@@ -269,14 +343,23 @@ export default function DashboardHome() {
                     <Gauge className="w-4 h-4" />
                   </div>
                   <span className="text-[10px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-100">
-                    800-1200
+                    {settings.tdsMin}-{settings.tdsMax}
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">Nutrients (TDS)</span>
-                  <span className="text-2xl font-bold text-text">
-                    {averages ? `${Math.round(averages.tds)} ppm` : "--"}
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    Nutrients (TDS)
                   </span>
+                  <span className="text-2xl font-bold text-text">
+                    {averages?.tds !== null && averages?.tds !== undefined
+                      ? `${averages.tds > 0 && averages.tds < 100 ? averages.tds.toFixed(1) : Math.round(averages.tds)} ppm`
+                      : "--"}
+                  </span>
+                  {averages?.tds !== null && averages?.tds !== undefined && (
+                    <span className="mt-1 inline-block text-[10px] font-mono font-bold text-indigo-600 bg-indigo-50 border border-indigo-100 px-2 py-0.5 rounded-md">
+                      EC: {tdsToEc(averages.tds).toFixed(2)} mS/cm
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -287,13 +370,17 @@ export default function DashboardHome() {
                     <Droplet className="w-4 h-4" />
                   </div>
                   <span className="text-[10px] font-bold text-blue-600 bg-blue-50 px-2 py-0.5 rounded-full border border-blue-100">
-                    &gt;50%
+                    &gt;{settings.waterLevelMin}%
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">Reservoir Level</span>
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    Reservoir Level
+                  </span>
                   <span className="text-2xl font-bold text-text">
-                    {averages ? `${Math.round(averages.waterLevel)}%` : "--"}
+                    {averages?.waterLevel !== null && averages?.waterLevel !== undefined
+                      ? `${Math.round(averages.waterLevel)}%`
+                      : "--"}
                   </span>
                 </div>
               </div>
@@ -309,9 +396,13 @@ export default function DashboardHome() {
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">Dis. Oxygen</span>
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    Dis. Oxygen
+                  </span>
                   <span className="text-2xl font-bold text-text">
-                    {averages ? `${averages.do.toFixed(1)} mg/L` : "--"}
+                    {averages?.do !== null && averages?.do !== undefined
+                      ? `${averages.do.toFixed(1)} mg/L`
+                      : "--"}
                   </span>
                 </div>
               </div>
@@ -323,16 +414,80 @@ export default function DashboardHome() {
                     <Wind className="w-4 h-4" />
                   </div>
                   <span className="text-[10px] font-bold text-teal-600 bg-teal-50 px-2 py-0.5 rounded-full border border-teal-100">
-                    50-70%
+                    {settings.humidityMin}-{settings.humidityMax}%
                   </span>
                 </div>
                 <div className="mt-4">
-                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">Air Humidity</span>
-                  <span className="text-2xl font-bold text-text">
-                    {averages ? `${Math.round(averages.humidity)}%` : "--"}
+                  <span className="block text-[11px] font-semibold text-text-muted uppercase tracking-wider">
+                    Air Humidity
                   </span>
+                  <span className="text-2xl font-bold text-text">
+                    {averages?.humidity !== null && averages?.humidity !== undefined
+                      ? `${Math.round(averages.humidity)}%`
+                      : "--"}
+                  </span>
+                  {averages?.humidity !== null && averages?.humidity !== undefined && (
+                    <span className="mt-1 block text-[10px] font-mono font-semibold text-teal-700">
+                      {averages.ambientTemp !== null && averages.ambientTemp !== undefined
+                        ? `Air: ${averages.ambientTemp.toFixed(1)}°C`
+                        : "RH avg"}
+                    </span>
+                  )}
                 </div>
               </div>
+            </div>
+
+            {/* Polyhouse Microclimate VPD Banner */}
+            <div className="mt-4 bg-white border border-border rounded-2xl p-4 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-start sm:items-center gap-3.5">
+                <div
+                  className={`p-2.5 rounded-xl border ${
+                    !vpdInfo
+                      ? "bg-surface border-border text-text-muted"
+                      : vpdInfo.status === "optimal"
+                      ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                      : vpdInfo.status === "warning"
+                      ? "bg-amber-50 border-amber-200 text-amber-700"
+                      : "bg-rose-50 border-rose-200 text-rose-700"
+                  }`}
+                >
+                  <Wind className="w-5 h-5" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-xs font-bold uppercase tracking-wider text-text-muted">
+                      Polyhouse Microclimate VPD
+                    </span>
+                    <span className="text-base font-extrabold font-mono text-text">
+                      {vpdInfo ? `${vpdInfo.vpdKpa.toFixed(2)} kPa` : "-- kPa"}
+                    </span>
+                    {vpdInfo && (
+                      <span
+                        className={`text-[10px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full border ${
+                          vpdInfo.status === "optimal"
+                            ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                            : vpdInfo.status === "warning"
+                            ? "bg-amber-50 text-amber-700 border-amber-200"
+                            : "bg-rose-50 text-rose-700 border-rose-200"
+                        }`}
+                      >
+                        {vpdInfo.zoneLabel}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-text-muted mt-0.5">
+                    {vpdInfo
+                      ? vpdInfo.recommendation
+                      : "Enable ambient temperature & humidity sensors on an online node to compute live Leaf-to-Air VPD."}
+                  </p>
+                </div>
+              </div>
+              <Link
+                href="/recipes"
+                className="btn-secondary text-xs h-9 px-3.5 shrink-0 flex items-center justify-center gap-1.5"
+              >
+                Crop &amp; CEA Recipes →
+              </Link>
             </div>
           </div>
 
@@ -341,9 +496,13 @@ export default function DashboardHome() {
             <div className="lg:col-span-2 space-y-4">
               <div className="flex items-center justify-between">
                 <h2 className="text-lg font-bold text-text flex items-center gap-2">
-                  <Cpu className="w-5 h-5 text-primary" /> Active Devices ({onlineDevices.length}/{devices.length})
+                  <Cpu className="w-5 h-5 text-primary" /> Active Devices (
+                  {onlineDevices.length}/{devices.length})
                 </h2>
-                <Link href="/devices" className="text-xs font-semibold text-primary hover:underline">
+                <Link
+                  href="/devices"
+                  className="text-xs font-semibold text-primary hover:underline"
+                >
                   View All Devices →
                 </Link>
               </div>
@@ -351,6 +510,9 @@ export default function DashboardHome() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {devices.map((device) => {
                   const latest = device.sensorReadings?.[0];
+                  const activeStr = device.activeSensors ?? latest?.activeSensors;
+                  const tempEnabled = isSensorEnabled(activeStr, "temperature");
+                  const levelEnabled = isSensorEnabled(activeStr, "waterLevel");
                   return (
                     <motion.div
                       key={device.deviceId}
@@ -359,27 +521,50 @@ export default function DashboardHome() {
                     >
                       <div>
                         <div className="flex items-center justify-between mb-2">
-                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                            device.isOnline ? "bg-primary-light text-primary-dark" : "bg-danger/10 text-danger"
-                          }`}>
-                            {device.isOnline ? "Online" : "Offline"}
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
+                                device.isOnline
+                                  ? "bg-primary-light text-primary-dark"
+                                  : "bg-danger/10 text-danger"
+                              }`}
+                            >
+                              {device.isOnline ? "Online" : "Offline"}
+                            </span>
+                            {device.isSimulated && (
+                              <span className="px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider bg-info/10 text-info">
+                                Sim
+                              </span>
+                            )}
+                          </div>
+                          <span className="text-[11px] text-text-muted font-mono">
+                            {device.deviceId}
                           </span>
-                          <span className="text-[11px] text-text-muted font-mono">{device.deviceId}</span>
                         </div>
                         <h3 className="font-bold text-text text-base">{device.name}</h3>
-                        <p className="text-xs text-text-muted mb-4">{device.system}</p>
+                        <p className="text-xs text-text-muted mb-4">
+                          {device.system || "NFT"}
+                        </p>
 
                         <div className="grid grid-cols-2 gap-3 mb-4 text-xs">
                           <div className="bg-surface p-2.5 rounded-xl border border-border/50">
-                            <span className="text-text-muted block text-[10px] uppercase font-semibold">Temperature</span>
+                            <span className="text-text-muted block text-[10px] uppercase font-semibold">
+                              Temperature
+                            </span>
                             <span className="font-bold text-text mt-0.5 block">
-                              {latest ? `${latest.temperature.toFixed(1)}°C` : "--"}
+                              {latest && tempEnabled
+                                ? `${(latest.temperature ?? 0).toFixed(1)}°C`
+                                : "--"}
                             </span>
                           </div>
                           <div className="bg-surface p-2.5 rounded-xl border border-border/50">
-                            <span className="text-text-muted block text-[10px] uppercase font-semibold">Water Level</span>
+                            <span className="text-text-muted block text-[10px] uppercase font-semibold">
+                              Water Level
+                            </span>
                             <span className="font-bold text-text mt-0.5 block">
-                              {latest ? `${latest.waterLevel}%` : "--"}
+                              {latest && levelEnabled
+                                ? `${Math.round(latest.waterLevel ?? 0)}%`
+                                : "--"}
                             </span>
                           </div>
                         </div>
@@ -387,7 +572,13 @@ export default function DashboardHome() {
 
                       <div className="flex items-center justify-between border-t border-border/50 pt-3">
                         <span className="text-[10px] text-text-muted">
-                          Last seen: {device.isOnline ? "Just now" : new Date(device.lastSeen).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                          Last seen:{" "}
+                          {device.isOnline
+                            ? formatRelativeTime(device.lastSeen)
+                            : new Date(device.lastSeen).toLocaleTimeString([], {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })}
                         </span>
                         <Link
                           href={`/devices/${device.deviceId}`}
@@ -409,18 +600,24 @@ export default function DashboardHome() {
                 <h2 className="text-base font-bold text-text mb-4 flex items-center gap-2">
                   <Play className="w-4 h-4 text-primary fill-primary" /> Quick Broadcast
                 </h2>
-                <p className="text-xs text-text-muted mb-4">Transmit system-wide signals directly to all online ESP32 controllers.</p>
+                <p className="text-xs text-text-muted mb-4">
+                  Transmit system-wide signals directly to all online ESP32 controllers.
+                </p>
                 <div className="space-y-3">
                   <button
                     disabled={quickActionLoading !== null}
-                    onClick={() => handleQuickAction("water_all", "pump_duration", "15")}
+                    onClick={() => handleQuickAction("water_all", "pump_duration", "30")}
                     className="w-full flex items-center justify-between p-3 rounded-xl border border-primary/20 bg-primary/5 hover:bg-primary/10 text-primary-dark transition-all text-xs font-semibold"
                   >
                     <div className="flex items-center gap-2">
                       <Droplet className="w-4 h-4 text-primary" />
-                      <span>Start All Pumps (15s Run)</span>
+                      <span>Start All Pumps (30s Dose)</span>
                     </div>
-                    {quickActionLoading === "water_all" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>Trigger</span>}
+                    {quickActionLoading === "water_all" ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <span>Trigger</span>
+                    )}
                   </button>
 
                   <button
@@ -432,7 +629,11 @@ export default function DashboardHome() {
                       <Sun className="w-4 h-4 text-orange-600" />
                       <span>Broadcasting: LED Lights ON</span>
                     </div>
-                    {quickActionLoading === "lights_on" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>Trigger</span>}
+                    {quickActionLoading === "lights_on" ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <span>Trigger</span>
+                    )}
                   </button>
 
                   <button
@@ -444,7 +645,11 @@ export default function DashboardHome() {
                       <Lightbulb className="w-4 h-4 text-text-muted" />
                       <span>Broadcasting: LED Lights OFF</span>
                     </div>
-                    {quickActionLoading === "lights_off" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>Trigger</span>}
+                    {quickActionLoading === "lights_off" ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <span>Trigger</span>
+                    )}
                   </button>
 
                   <button
@@ -460,7 +665,11 @@ export default function DashboardHome() {
                       <RefreshCw className="w-4 h-4 text-danger" />
                       <span>Reboot Online Gateways</span>
                     </div>
-                    {quickActionLoading === "restart_all" ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <span>Trigger</span>}
+                    {quickActionLoading === "restart_all" ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <span>Trigger</span>
+                    )}
                   </button>
                 </div>
               </div>
@@ -471,14 +680,19 @@ export default function DashboardHome() {
                   <h2 className="text-base font-bold text-text flex items-center gap-2">
                     <AlertTriangle className="w-4 h-4 text-warning" /> Active Alerts Feed
                   </h2>
-                  <Link href="/alerts" className="text-xs font-semibold text-primary hover:underline">
+                  <Link
+                    href="/alerts"
+                    className="text-xs font-semibold text-primary hover:underline"
+                  >
                     View Logs
                   </Link>
                 </div>
 
                 {alerts.length === 0 ? (
                   <div className="text-center py-6 border border-dashed border-border rounded-xl">
-                    <p className="text-xs text-text-muted font-medium">No unresolved warning states.</p>
+                    <p className="text-xs text-text-muted font-medium">
+                      No unresolved warning states.
+                    </p>
                   </div>
                 ) : (
                   <div className="space-y-3">
@@ -498,11 +712,16 @@ export default function DashboardHome() {
                             {alert.severity}
                           </span>
                           <span className="text-[10px] text-text-muted/80">
-                            {new Date(alert.timestamp).toLocaleTimeString([], {hour: '2-digit', minute:'2-digit'})}
+                            {new Date(alert.timestamp).toLocaleTimeString([], {
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })}
                           </span>
                         </div>
                         <p className="font-medium">{alert.message}</p>
-                        <span className="text-[10px] text-text-muted font-mono">{alert.deviceName} ({alert.deviceId})</span>
+                        <span className="text-[10px] text-text-muted font-mono">
+                          {alert.deviceName} ({alert.deviceId})
+                        </span>
                       </div>
                     ))}
                   </div>

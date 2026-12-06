@@ -38,6 +38,7 @@ const PALETTE_ITEMS: Array<{
   { type: 'relay', name: '5V Relay Module', category: 'Actuators', icon: Zap, desc: 'Peristaltic pump / valve control relay' },
   { type: 'led', name: 'Status LED Indicator', category: 'Actuators', icon: Lightbulb, desc: 'General status LED' },
   { type: 'dht22', name: 'DHT22 Sensor', category: 'Sensors', icon: Thermometer, desc: 'Greenhouse temp & humidity probe' },
+  { type: 'ds18b20', name: 'DS18B20 Water Temp', category: 'Sensors', icon: Thermometer, desc: 'OneWire waterproof temperature probe (GPIO 4)' },
 ];
 
 export default function ComponentPalette({ onAddComponent }: ComponentPaletteProps) {

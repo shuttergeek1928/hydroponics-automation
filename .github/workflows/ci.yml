@@ -17,16 +17,13 @@ jobs:
       - name: Setup .NET SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: '10.0.x'
 
       - name: Restore Dependencies
-        run: dotnet restore iot-backend/IoTBackend.csproj
+        run: dotnet restore HydroponicsAutomation.slnx
 
-      - name: Build Backend
-        run: dotnet build iot-backend/IoTBackend.csproj --configuration Release --no-restore
-
-      - name: Build Simulator
-        run: dotnet build iot-simulator/IoTSimulator.csproj --configuration Release
+      - name: Build Solution (Backend & CLI Simulator)
+        run: dotnet build HydroponicsAutomation.slnx --configuration Release --no-restore
 
   frontend-build:
     name: Build & Lint Next.js Frontend
@@ -49,7 +46,6 @@ jobs:
       - name: Lint Frontend
         run: npm run lint
         working-directory: iot-frontend
-        continue-on-error: true
 
       - name: Build Next.js
         run: npm run build

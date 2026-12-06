@@ -1,6 +1,8 @@
+using System;
 using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using IoTBackend.Data;
+using IoTBackend.Hubs;
 using IoTBackend.Services;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -9,33 +11,55 @@ builder.Services.AddControllers()
     .AddJsonOptions(options =>
     {
         options.JsonSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
-        options.JsonSerializerOptions.DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull;
+    });
+
+builder.Services.AddSignalR()
+    .AddJsonProtocol(options =>
+    {
+        options.PayloadSerializerOptions.ReferenceHandler = ReferenceHandler.IgnoreCycles;
     });
 
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen();
 
 builder.Services.AddDbContext<IoTDbContext>(options =>
-    options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
+    options.UseSqlServer(
+        builder.Configuration.GetConnectionString("DefaultConnection"),
+        sqlOptions => sqlOptions.EnableRetryOnFailure()));
+
+builder.Services.AddSingleton<IRealtimeBroadcaster, RealtimeBroadcaster>();
+builder.Services.AddSingleton<HardwareSimulatorService>();
+builder.Services.AddSingleton<IHardwareSimulatorService>(sp => sp.GetRequiredService<HardwareSimulatorService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<HardwareSimulatorService>());
 
 builder.Services.AddScoped<IDeviceService, DeviceService>();
-builder.Services.AddHostedService<IoTBackend.Services.ScheduleRunner>();
+builder.Services.AddHostedService<DeviceWatchdogService>();
+builder.Services.AddHostedService<ScheduleAutomationService>();
 
 builder.Services.AddCors(options =>
 {
-    options.AddPolicy("AllowAll",
-        builder => builder
-            .AllowAnyOrigin()
+    options.AddPolicy("FrontendCors", policy =>
+        policy.SetIsOriginAllowed(_ => true)
+            .AllowAnyHeader()
             .AllowAnyMethod()
-            .AllowAnyHeader());
+            .AllowCredentials());
 });
 
 var app = builder.Build();
 
 using (var scope = app.Services.CreateScope())
 {
-    var db = scope.ServiceProvider.GetRequiredService<IoTDbContext>();
-    db.Database.Migrate();
+    var logger = scope.ServiceProvider.GetRequiredService<ILogger<Program>>();
+    try
+    {
+        var db = scope.ServiceProvider.GetRequiredService<IoTDbContext>();
+        await db.Database.MigrateAsync();
+        await DbSeeder.SeedAsync(db);
+    }
+    catch (Exception ex)
+    {
+        logger.LogWarning(ex, "Database migration or seeding failed at startup; continuing without blocking host startup.");
+    }
 }
 
 if (app.Environment.IsDevelopment())
@@ -45,8 +69,9 @@ if (app.Environment.IsDevelopment())
 }
 
 app.UseRouting();
-app.UseCors("AllowAll");
+app.UseCors("FrontendCors");
 app.UseAuthorization();
 app.MapControllers();
+app.MapHub<HydroponicsHub>("/hubs/hydroponics");
 
 app.Run();

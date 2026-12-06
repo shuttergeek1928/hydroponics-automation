@@ -137,14 +137,19 @@ export function generateReadingAtTime(deviceId: string, timestamp: Date): Sensor
   };
 }
 
-export function generateSensorHistory(deviceId: string, hours: number = 24): SensorReading[] {
+export function generateSensorHistory(
+  deviceId: string,
+  hours: number = 24,
+  pointCount: number = 120
+): SensorReading[] {
   const points: SensorReading[] = [];
-  const now = new Date();
-  const intervalSeconds = 30;
-  const totalPoints = (hours * 3600) / intervalSeconds;
+  const now = Date.now();
+  const totalPoints = Math.max(1, pointCount);
+  const intervalMs = Math.max(1000, Math.round((hours * 3600 * 1000) / totalPoints));
 
-  for (let i = totalPoints - 1; i >= 0; i--) {
-    const timestamp = new Date(now.getTime() - i * intervalSeconds * 1000);
+  // Newest-first: index 0 is now, last index is oldest
+  for (let i = 0; i < totalPoints; i++) {
+    const timestamp = new Date(now - i * intervalMs);
     points.push(generateReadingAtTime(deviceId, timestamp));
   }
 

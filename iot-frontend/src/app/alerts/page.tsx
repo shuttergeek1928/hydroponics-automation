@@ -1,153 +1,144 @@
 // src/app/alerts/page.tsx
 "use client";
 
-import React, { useState, useEffect } from "react";
+import React, { useState } from "react";
 import { motion } from "framer-motion";
 import {
   AlertTriangle,
-  Bell,
   CheckCircle2,
   Trash2,
-  Sliders,
   RefreshCw,
   Info,
   SlidersHorizontal,
   Save,
-  Check
+  Check,
 } from "lucide-react";
-import { api, AlertLog, SystemSettings } from "@/lib/api";
-import PageTransition from "@/components/PageTransition";
+import { api } from "@/lib/api";
+import { useRealtime } from "@/lib/realtime";
 import { useToast } from "@/components/ui/Toast";
+import PageTransition from "@/components/PageTransition";
 
 export default function AlertsPage() {
-  const [alerts, setAlerts] = useState<AlertLog[]>([]);
-  const [settings, setSettings] = useState<SystemSettings | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { alerts, settings, loading, refreshAll } = useRealtime();
+  const { showToast } = useToast();
+
   const [saveSuccess, setSaveSuccess] = useState(false);
-  const { toast } = useToast();
+  const [saving, setSaving] = useState(false);
+  const [syncing, setSyncing] = useState(false);
   const [filter, setFilter] = useState<"all" | "active" | "resolved">("active");
 
-  // Threshold form inputs
-  const [phMin, setPhMin] = useState("");
-  const [phMax, setPhMax] = useState("");
-  const [tdsMin, setTdsMin] = useState("");
-  const [tdsMax, setTdsMax] = useState("");
-  const [tempMin, setTempMin] = useState("");
-  const [tempMax, setTempMax] = useState("");
+  // Threshold form overrides overlaid on live settings
+  const [edits, setEdits] = useState<{
+    phMin?: string;
+    phMax?: string;
+    tdsMin?: string;
+    tdsMax?: string;
+    tempMin?: string;
+    tempMax?: string;
+  }>({});
 
-  const fetchData = async (initForm = false) => {
+  const phMin = edits.phMin ?? settings.phMin.toString();
+  const phMax = edits.phMax ?? settings.phMax.toString();
+  const tdsMin = edits.tdsMin ?? settings.tdsMin.toString();
+  const tdsMax = edits.tdsMax ?? settings.tdsMax.toString();
+  const tempMin = edits.tempMin ?? settings.tempMin.toString();
+  const tempMax = edits.tempMax ?? settings.tempMax.toString();
+
+  const handleSync = async () => {
+    setSyncing(true);
     try {
-      setAlerts(await api.fetchAlerts());
-
-      let sysSettings = api.getSettings();
-      try {
-        sysSettings = await api.fetchSettings();
-      } catch {
-        // keep cached thresholds if settings cannot be refreshed
-      }
-      setSettings(sysSettings);
-
-      // Only overwrite the form on first load or after saving, never while the user is typing
-      if (initForm) {
-        setPhMin(sysSettings.phMin.toString());
-        setPhMax(sysSettings.phMax.toString());
-        setTdsMin(sysSettings.tdsMin.toString());
-        setTdsMax(sysSettings.tdsMax.toString());
-        setTempMin(sysSettings.tempMin.toString());
-        setTempMax(sysSettings.tempMax.toString());
-      }
-    } catch (err) {
-      console.error(err);
-      toast(err instanceof Error ? err.message : "Failed to load alerts.", "error");
+      await refreshAll();
+      showToast("Alerts feed synchronized", "success");
+    } catch {
+      showToast("Failed to sync alerts", "error");
     } finally {
-      setLoading(false);
+      setSyncing(false);
     }
   };
-
-  useEffect(() => {
-    fetchData(true);
-    const interval = setInterval(() => fetchData(), 10000);
-    return () => clearInterval(interval);
-  }, []);
 
   const handleDismiss = async (id: string) => {
     try {
       await api.dismissAlert(id);
-      await fetchData();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to resolve alert.", "error");
+      await refreshAll();
+      showToast("Alert marked as resolved", "success");
+    } catch {
+      showToast("Failed to resolve alert", "error");
     }
   };
 
   const handleClearResolved = async () => {
     try {
       await api.clearResolvedAlerts();
-      await fetchData();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to clear resolved alerts.", "error");
+      await refreshAll();
+      showToast("Resolved alerts cleared", "info");
+    } catch {
+      showToast("Failed to clear resolved alerts", "error");
     }
   };
 
   const handleSaveThresholds = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!settings) return;
-
-    const values = {
-      phMin: parseFloat(phMin),
-      phMax: parseFloat(phMax),
-      tdsMin: parseFloat(tdsMin),
-      tdsMax: parseFloat(tdsMax),
-      tempMin: parseFloat(tempMin),
-      tempMax: parseFloat(tempMax)
-    };
-    if (Object.values(values).some(v => !Number.isFinite(v))) {
-      toast("Every threshold needs a valid number.", "error");
-      return;
-    }
-    if (values.phMin >= values.phMax || values.tdsMin >= values.tdsMax || values.tempMin >= values.tempMax) {
-      toast("Each minimum threshold must be lower than its maximum.", "error");
-      return;
-    }
-
+    setSaving(true);
     try {
-      await api.updateSettings(values);
+      await api.updateSettings({
+        phMin: parseFloat(phMin),
+        phMax: parseFloat(phMax),
+        tdsMin: parseInt(tdsMin, 10),
+        tdsMax: parseInt(tdsMax, 10),
+        tempMin: parseFloat(tempMin),
+        tempMax: parseFloat(tempMax),
+      });
+      setEdits({});
+      await refreshAll();
       setSaveSuccess(true);
+      showToast("Alert threshold calibration saved", "success");
       setTimeout(() => setSaveSuccess(false), 3000);
-      await fetchData(true);
-    } catch (err) {
-      toast(err instanceof Error ? err.message : "Failed to save thresholds.", "error");
+    } catch {
+      showToast("Saved locally, but backend sync failed", "warning");
+    } finally {
+      setSaving(false);
     }
   };
 
-  // Filter logic
-  const filteredAlerts = alerts.filter(a => {
+  const filteredAlerts = alerts.filter((a) => {
     if (filter === "active") return !a.resolved;
     if (filter === "resolved") return a.resolved;
     return true;
   });
 
-  const activeCount = alerts.filter(a => !a.resolved).length;
-  const warningCount = alerts.filter(a => !a.resolved && a.severity === "warning").length;
-  const criticalCount = alerts.filter(a => !a.resolved && a.severity === "critical").length;
+  const activeCount = alerts.filter((a) => !a.resolved).length;
+  const warningCount = alerts.filter(
+    (a) => !a.resolved && a.severity === "warning"
+  ).length;
+  const criticalCount = alerts.filter(
+    (a) => !a.resolved && a.severity === "critical"
+  ).length;
 
   return (
     <PageTransition>
       {/* Header section */}
       <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 mb-8">
         <div>
-          <h1 className="text-3xl font-bold tracking-tight text-text">Alerts & Warning Logs</h1>
-          <p className="text-text-muted mt-1">Configure warning thresholds and handle system notifications.</p>
+          <h1 className="text-3xl font-bold tracking-tight text-text">
+            Alerts & Warning Logs
+          </h1>
+          <p className="text-text-muted mt-1">
+            Configure warning thresholds and handle system notifications.
+          </p>
         </div>
         <button
-          onClick={() => fetchData()}
+          onClick={handleSync}
+          disabled={syncing}
           className="btn-secondary text-xs h-10 px-4 flex items-center gap-2 self-start md:self-auto"
         >
-          <RefreshCw className="w-3.5 h-3.5" />
+          <RefreshCw
+            className={`w-3.5 h-3.5 ${loading || syncing ? "animate-spin" : ""}`}
+          />
           Sync Feed
         </button>
       </div>
 
-      {loading ? (
+      {loading && alerts.length === 0 ? (
         <div className="flex-1 flex items-center justify-center min-h-[300px]">
           <RefreshCw className="w-8 h-8 text-primary animate-spin" />
         </div>
@@ -158,16 +149,28 @@ export default function AlertsPage() {
             {/* Statistics Banner */}
             <div className="grid grid-cols-3 gap-4">
               <div className="bg-white border border-border p-4 rounded-2xl shadow-xs">
-                <span className="block text-[11px] font-bold text-text-muted uppercase tracking-wider">Unresolved Logs</span>
-                <span className="text-3xl font-extrabold text-text mt-1 block">{activeCount}</span>
+                <span className="block text-[11px] font-bold text-text-muted uppercase tracking-wider">
+                  Unresolved Logs
+                </span>
+                <span className="text-3xl font-extrabold text-text mt-1 block">
+                  {activeCount}
+                </span>
               </div>
               <div className="bg-white border border-border p-4 rounded-2xl shadow-xs">
-                <span className="block text-[11px] font-bold text-warning uppercase tracking-wider">Warnings</span>
-                <span className="text-3xl font-extrabold text-warning mt-1 block">{warningCount}</span>
+                <span className="block text-[11px] font-bold text-warning uppercase tracking-wider">
+                  Warnings
+                </span>
+                <span className="text-3xl font-extrabold text-warning mt-1 block">
+                  {warningCount}
+                </span>
               </div>
               <div className="bg-white border border-border p-4 rounded-2xl shadow-xs">
-                <span className="block text-[11px] font-bold text-danger uppercase tracking-wider">Criticals</span>
-                <span className="text-3xl font-extrabold text-danger mt-1 block">{criticalCount}</span>
+                <span className="block text-[11px] font-bold text-danger uppercase tracking-wider">
+                  Criticals
+                </span>
+                <span className="text-3xl font-extrabold text-danger mt-1 block">
+                  {criticalCount}
+                </span>
               </div>
             </div>
 
@@ -179,7 +182,9 @@ export default function AlertsPage() {
                   <button
                     onClick={() => setFilter("active")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                      filter === "active" ? "bg-white text-primary-dark shadow-xs" : "text-text-muted hover:text-text"
+                      filter === "active"
+                        ? "bg-white text-primary-dark shadow-xs"
+                        : "text-text-muted hover:text-text"
                     }`}
                   >
                     Active ({activeCount})
@@ -187,7 +192,9 @@ export default function AlertsPage() {
                   <button
                     onClick={() => setFilter("resolved")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                      filter === "resolved" ? "bg-white text-text shadow-xs" : "text-text-muted hover:text-text"
+                      filter === "resolved"
+                        ? "bg-white text-text shadow-xs"
+                        : "text-text-muted hover:text-text"
                     }`}
                   >
                     Resolved History
@@ -195,14 +202,16 @@ export default function AlertsPage() {
                   <button
                     onClick={() => setFilter("all")}
                     className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
-                      filter === "all" ? "bg-white text-text shadow-xs" : "text-text-muted hover:text-text"
+                      filter === "all"
+                        ? "bg-white text-text shadow-xs"
+                        : "text-text-muted hover:text-text"
                     }`}
                   >
                     All Logs
                   </button>
                 </div>
 
-                {filter !== "active" && alerts.some(a => a.resolved) && (
+                {filter !== "active" && alerts.some((a) => a.resolved) && (
                   <button
                     onClick={handleClearResolved}
                     className="text-xs font-semibold text-danger hover:underline flex items-center gap-1 self-end sm:self-auto"
@@ -216,8 +225,12 @@ export default function AlertsPage() {
               {filteredAlerts.length === 0 ? (
                 <div className="text-center py-16 border border-dashed border-border rounded-2xl flex flex-col items-center justify-center bg-surface/30">
                   <CheckCircle2 className="w-10 h-10 text-primary mb-2" />
-                  <p className="text-sm font-bold text-text">No alerts matching filter criteria</p>
-                  <p className="text-xs text-text-muted mt-0.5">Everything is operating inside safety margins.</p>
+                  <p className="text-sm font-bold text-text">
+                    No alerts matching filter criteria
+                  </p>
+                  <p className="text-xs text-text-muted mt-0.5">
+                    Everything is operating inside safety margins.
+                  </p>
                 </div>
               ) : (
                 <div className="space-y-4">
@@ -237,18 +250,21 @@ export default function AlertsPage() {
                       }`}
                     >
                       <div className="flex gap-3.5 items-start">
-                        <div className={`p-2.5 rounded-xl border mt-0.5 ${
-                          alert.resolved
-                            ? "bg-border/60 text-text-muted border-border"
-                            : alert.severity === "critical"
-                            ? "bg-danger/10 text-danger border-danger/10"
-                            : alert.severity === "warning"
-                            ? "bg-warning/10 text-warning border-warning/10"
-                            : "bg-blue-100 text-blue-700 border-blue-200"
-                        }`}>
+                        <div
+                          className={`p-2.5 rounded-xl border mt-0.5 ${
+                            alert.resolved
+                              ? "bg-border/60 text-text-muted border-border"
+                              : alert.severity === "critical"
+                              ? "bg-danger/10 text-danger border-danger/10"
+                              : alert.severity === "warning"
+                              ? "bg-warning/10 text-warning border-warning/10"
+                              : "bg-blue-100 text-blue-700 border-blue-200"
+                          }`}
+                        >
                           {alert.resolved ? (
                             <CheckCircle2 className="w-5 h-5" />
-                          ) : alert.severity === "critical" || alert.severity === "warning" ? (
+                          ) : alert.severity === "critical" ||
+                            alert.severity === "warning" ? (
                             <AlertTriangle className="w-5 h-5 animate-pulse" />
                           ) : (
                             <Info className="w-5 h-5" />
@@ -257,26 +273,34 @@ export default function AlertsPage() {
 
                         <div>
                           <div className="flex items-center gap-2">
-                            <span className={`text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
-                              alert.resolved
-                                ? "bg-border text-text-muted"
-                                : alert.severity === "critical"
-                                ? "bg-danger text-white animate-pulse"
-                                : alert.severity === "warning"
-                                ? "bg-warning text-white"
-                                : "bg-blue-500 text-white"
-                            }`}>
+                            <span
+                              className={`text-[9px] font-bold uppercase tracking-wider px-2 py-0.5 rounded ${
+                                alert.resolved
+                                  ? "bg-border text-text-muted"
+                                  : alert.severity === "critical"
+                                  ? "bg-danger text-white animate-pulse"
+                                  : alert.severity === "warning"
+                                  ? "bg-warning text-white"
+                                  : "bg-blue-500 text-white"
+                              }`}
+                            >
                               {alert.resolved ? "Resolved" : alert.severity}
                             </span>
                             <span className="text-[10px] text-text-muted font-bold font-mono">
                               {alert.deviceId}
                             </span>
                           </div>
-                          <p className="font-bold text-text text-sm mt-1.5">{alert.message}</p>
+                          <p className="font-bold text-text text-sm mt-1.5">
+                            {alert.message}
+                          </p>
                           <div className="flex items-center gap-2 mt-1">
-                            <span className="text-[10px] text-text-muted font-semibold">{alert.deviceName}</span>
+                            <span className="text-[10px] text-text-muted font-semibold">
+                              {alert.deviceName}
+                            </span>
                             <span className="text-[9px] text-text-muted">•</span>
-                            <span className="text-[10px] text-text-muted font-mono">{new Date(alert.timestamp).toLocaleString()}</span>
+                            <span className="text-[10px] text-text-muted font-mono">
+                              {new Date(alert.timestamp).toLocaleString()}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -300,35 +324,46 @@ export default function AlertsPage() {
           <div className="lg:col-span-1 space-y-6">
             <div className="bg-white border border-border rounded-3xl p-5 shadow-xs">
               <h2 className="text-base font-bold text-text mb-2 flex items-center gap-2">
-                <SlidersHorizontal className="w-4 h-4 text-primary" /> Range Configurations
+                <SlidersHorizontal className="w-4 h-4 text-primary" /> Range
+                Configurations
               </h2>
               <p className="text-xs text-text-muted mb-6 leading-relaxed">
-                Calibrate thresholds used by HydroFlow to parse telemetry drift and raise warnings. Values are persisted locally.
+                Calibrate thresholds used by HydroFlow to parse telemetry drift and raise warnings.
               </p>
 
               <form onSubmit={handleSaveThresholds} className="space-y-5">
                 {/* pH Limits */}
                 <div className="space-y-2 border-b border-border pb-4">
-                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">pH Target Range</span>
+                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">
+                    pH Target Range
+                  </span>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Min (Lower Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Min (Lower Limit)
+                      </label>
                       <input
                         type="number"
                         step="0.1"
                         value={phMin}
-                        onChange={(e) => setPhMin(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, phMin: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Max (Upper Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Max (Upper Limit)
+                      </label>
                       <input
                         type="number"
                         step="0.1"
                         value={phMax}
-                        onChange={(e) => setPhMax(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, phMax: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
@@ -338,24 +373,34 @@ export default function AlertsPage() {
 
                 {/* TDS Limits */}
                 <div className="space-y-2 border-b border-border pb-4">
-                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">TDS Range (ppm)</span>
+                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">
+                    TDS Range (ppm)
+                  </span>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Min (Lower Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Min (Lower Limit)
+                      </label>
                       <input
                         type="number"
                         value={tdsMin}
-                        onChange={(e) => setTdsMin(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, tdsMin: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Max (Upper Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Max (Upper Limit)
+                      </label>
                       <input
                         type="number"
                         value={tdsMax}
-                        onChange={(e) => setTdsMax(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, tdsMax: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
@@ -365,26 +410,36 @@ export default function AlertsPage() {
 
                 {/* Temp Limits */}
                 <div className="space-y-2 pb-2">
-                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">Water Temp Range (°C)</span>
+                  <span className="block text-xs font-bold text-text-muted uppercase tracking-wider">
+                    Water Temp Range (°C)
+                  </span>
                   <div className="grid grid-cols-2 gap-4">
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Min (Lower Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Min (Lower Limit)
+                      </label>
                       <input
                         type="number"
                         step="0.5"
                         value={tempMin}
-                        onChange={(e) => setTempMin(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, tempMin: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
                     </div>
                     <div>
-                      <label className="text-[10px] font-bold text-text-muted block mb-1">Max (Upper Limit)</label>
+                      <label className="text-[10px] font-bold text-text-muted block mb-1">
+                        Max (Upper Limit)
+                      </label>
                       <input
                         type="number"
                         step="0.5"
                         value={tempMax}
-                        onChange={(e) => setTempMax(e.target.value)}
+                        onChange={(e) =>
+                          setEdits((prev) => ({ ...prev, tempMax: e.target.value }))
+                        }
                         className="w-full bg-surface border border-border px-3 py-2 rounded-xl text-xs focus:outline-none focus:border-primary font-mono"
                         required
                       />
@@ -394,6 +449,7 @@ export default function AlertsPage() {
 
                 <button
                   type="submit"
+                  disabled={saving}
                   className="w-full btn-primary h-11 text-xs font-bold flex items-center justify-center gap-2 mt-4"
                 >
                   {saveSuccess ? (
@@ -402,7 +458,8 @@ export default function AlertsPage() {
                     </>
                   ) : (
                     <>
-                      <Save className="w-4 h-4" /> Save Ideal Calibration
+                      <Save className="w-4 h-4" />{" "}
+                      {saving ? "Saving..." : "Save Ideal Calibration"}
                     </>
                   )}
                 </button>

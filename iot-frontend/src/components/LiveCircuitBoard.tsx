@@ -1,8 +1,12 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { motion } from 'framer-motion';
-import { Device, SensorReading } from '@/lib/api';
+import { api } from '@/lib/api';
+import { useRealtime } from '@/lib/realtime';
+import { Device, SensorReading } from '@/lib/types';
+import { isSensorEnabled } from '@/lib/utils';
+import { useToast } from '@/components/ui/Toast';
 import {
   Activity,
   Droplet,
@@ -17,7 +21,7 @@ import {
   Settings2,
   Save,
   Check,
-  Power
+  Power,
 } from 'lucide-react';
 
 export type BoardType = 'esp32' | 'esp8266';
@@ -28,7 +32,16 @@ interface LiveCircuitBoardProps {
 
 export interface PlacedComponent {
   instanceId: string;
-  type: 'ph' | 'tds' | 'waterLevel' | 'do' | 'pump' | 'led' | 'dht22' | 'solenoid';
+  type:
+    | 'ph'
+    | 'tds'
+    | 'waterLevel'
+    | 'do'
+    | 'pump'
+    | 'led'
+    | 'dht22'
+    | 'ds18b20'
+    | 'solenoid';
   name: string;
   pinKey: string; // Pin ID it connects to
   pos: { x: number; y: number }; // Canvas coordinates
@@ -39,7 +52,7 @@ interface PinDef {
   label: string;
   row: 'top' | 'bottom';
   index: number; // 0 to 14
-  pinType: 'gpio' | 'power' | 'gnd';
+  pinType: 'gpio' | 'power' | 'gnd' | 'control';
 }
 
 interface BoardProfile {
@@ -49,6 +62,7 @@ interface BoardProfile {
   topPins: PinDef[];
   bottomPins: PinDef[];
   vccPinId: string;
+  vcc3v3PinId: string;
   gndPinId: string;
 }
 
@@ -58,9 +72,10 @@ const BOARD_PROFILES: Record<BoardType, BoardProfile> = {
     chipLabel: 'ESP-WROOM-32',
     subLabel: 'Dual Core 2.4GHz Wi-Fi + BT',
     vccPinId: 'vin',
+    vcc3v3PinId: '3v3',
     gndPinId: 'gnd1',
     topPins: [
-      { id: 'en', label: 'EN', row: 'top', index: 0, pinType: 'power' },
+      { id: 'en', label: 'EN', row: 'top', index: 0, pinType: 'control' },
       { id: 'gpio-36', label: 'VP/36', row: 'top', index: 1, pinType: 'gpio' },
       { id: 'gpio-39', label: 'VN/39', row: 'top', index: 2, pinType: 'gpio' },
       { id: 'gpio-34', label: 'G34', row: 'top', index: 3, pinType: 'gpio' },
@@ -99,6 +114,7 @@ const BOARD_PROFILES: Record<BoardType, BoardProfile> = {
     chipLabel: 'ESP8266MOD',
     subLabel: '802.11 b/g/n Wi-Fi SoC',
     vccPinId: 'vin',
+    vcc3v3PinId: '3v3_1',
     gndPinId: 'gnd2',
     topPins: [
       { id: 'a0', label: 'A0', row: 'top', index: 0, pinType: 'gpio' },
@@ -112,8 +128,8 @@ const BOARD_PROFILES: Record<BoardType, BoardProfile> = {
       { id: 'clk', label: 'CLK', row: 'top', index: 8, pinType: 'gpio' },
       { id: 'gnd1', label: 'GND', row: 'top', index: 9, pinType: 'gnd' },
       { id: '3v3_1', label: '3V3', row: 'top', index: 10, pinType: 'power' },
-      { id: 'en', label: 'EN', row: 'top', index: 11, pinType: 'power' },
-      { id: 'rst', label: 'RST', row: 'top', index: 12, pinType: 'power' },
+      { id: 'en', label: 'EN', row: 'top', index: 11, pinType: 'control' },
+      { id: 'rst', label: 'RST', row: 'top', index: 12, pinType: 'control' },
       { id: 'gnd2', label: 'GND', row: 'top', index: 13, pinType: 'gnd' },
       { id: 'vin', label: '5V', row: 'top', index: 14, pinType: 'power' },
     ],
@@ -139,12 +155,13 @@ const BOARD_PROFILES: Record<BoardType, BoardProfile> = {
 
 const DEFAULT_COMPONENTS: Record<BoardType, PlacedComponent[]> = {
   esp32: [
-    { instanceId: 'c1', type: 'ph', name: 'pH Sensor Probe', pinKey: 'gpio-36', pos: { x: 50, y: 40 } },
-    { instanceId: 'c2', type: 'tds', name: 'EC / TDS Probe', pinKey: 'gpio-39', pos: { x: 260, y: 40 } },
-    { instanceId: 'c3', type: 'waterLevel', name: 'Water Level Probe', pinKey: 'gpio-34', pos: { x: 470, y: 40 } },
-    { instanceId: 'c4', type: 'do', name: 'Dissolved O2 Probe', pinKey: 'gpio-35', pos: { x: 680, y: 40 } },
+    { instanceId: 'c1', type: 'ph', name: 'pH Sensor Probe', pinKey: 'gpio-36', pos: { x: 40, y: 40 } },
+    { instanceId: 'c2', type: 'tds', name: 'EC / TDS Probe', pinKey: 'gpio-32', pos: { x: 235, y: 40 } },
+    { instanceId: 'c3', type: 'waterLevel', name: 'Water Level Probe', pinKey: 'gpio-34', pos: { x: 430, y: 40 } },
+    { instanceId: 'c4', type: 'do', name: 'Dissolved O2 Probe', pinKey: 'gpio-35', pos: { x: 625, y: 40 } },
     { instanceId: 'c5', type: 'pump', name: 'Peristaltic Pump Relay', pinKey: 'gpio-26', pos: { x: 740, y: 500 } },
     { instanceId: 'c6', type: 'led', name: 'Status LED Indicator', pinKey: 'gpio-2', pos: { x: 260, y: 500 } },
+    { instanceId: 'c7', type: 'ds18b20', name: 'DS18B20 Water Temp', pinKey: 'gpio-4', pos: { x: 500, y: 500 } },
   ],
   esp8266: [
     { instanceId: 'c1', type: 'ph', name: 'pH Sensor Probe', pinKey: 'a0', pos: { x: 50, y: 40 } },
@@ -161,44 +178,152 @@ const COMPONENT_TYPES = [
   { type: 'tds', name: 'EC / TDS Meter', icon: Gauge },
   { type: 'waterLevel', name: 'Water Level Sensor', icon: Droplet },
   { type: 'do', name: 'Dissolved O2 Probe', icon: Flame },
+  { type: 'ds18b20', name: 'DS18B20 Water Temp', icon: Thermometer },
+  { type: 'dht22', name: 'DHT22 Temp/Humidity', icon: Thermometer },
   { type: 'pump', name: '5V Pump Relay', icon: Zap },
   { type: 'led', name: 'Status LED Indicator', icon: Lightbulb },
-  { type: 'dht22', name: 'DHT22 Temp/Humidity', icon: Thermometer },
 ];
 
+const FIVE_VOLT_TYPES = new Set<PlacedComponent['type']>(['pump', 'solenoid']);
+
+let liveCircuitCompSeq = 1;
+function nextLiveComponentId(): string {
+  liveCircuitCompSeq += 1;
+  return `c_${Date.now()}_${liveCircuitCompSeq}`;
+}
+
+function loadStoredLayout(boardKey: BoardType): PlacedComponent[] {
+  if (typeof window === 'undefined') return DEFAULT_COMPONENTS[boardKey];
+  const saved = localStorage.getItem(`hf_circuit_${boardKey}`);
+  if (saved) {
+    try {
+      return JSON.parse(saved) as PlacedComponent[];
+    } catch {
+      return DEFAULT_COMPONENTS[boardKey];
+    }
+  }
+  return DEFAULT_COMPONENTS[boardKey];
+}
+
 export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
+  const { settings } = useRealtime();
+  const { showToast } = useToast();
   const [selectedBoard, setSelectedBoard] = useState<BoardType>('esp32');
-  const [components, setComponents] = useState<PlacedComponent[]>(DEFAULT_COMPONENTS['esp32']);
+  const [components, setComponents] = useState<PlacedComponent[]>(() =>
+    loadStoredLayout('esp32')
+  );
   const [activeConfigId, setActiveConfigId] = useState<string | null>(null);
   const [isSaved, setIsSaved] = useState(false);
 
+  const svgRef = useRef<SVGSVGElement | null>(null);
+  const dragStateRef = useRef<{
+    instanceId: string;
+    startClientX: number;
+    startClientY: number;
+    origPos: { x: number; y: number };
+  } | null>(null);
+
   const reading: SensorReading | undefined = device?.sensorReadings?.[0];
   const isOnline = device?.isOnline ?? false;
+  const activeSensorsStr = reading?.activeSensors ?? device?.activeSensors;
   const board = BOARD_PROFILES[selectedBoard];
 
-  // Load stored custom layout if available
+  // Load saved layout from backend first, falling back to localStorage
   useEffect(() => {
-    const saved = localStorage.getItem(`hf_circuit_${selectedBoard}`);
-    if (saved) {
-      try {
-        setComponents(JSON.parse(saved));
-      } catch (e) {
-        setComponents(DEFAULT_COMPONENTS[selectedBoard]);
+    let cancelled = false;
+    (async () => {
+      if (device?.deviceId) {
+        try {
+          const layoutKey = `${device.deviceId}_live_${selectedBoard}`;
+          const remote = await api.getCircuitLayout(layoutKey);
+          if (!cancelled && remote?.componentsJson) {
+            const parsed = JSON.parse(remote.componentsJson) as PlacedComponent[];
+            if (Array.isArray(parsed) && parsed.length > 0) {
+              setComponents(parsed);
+              return;
+            }
+          }
+        } catch {
+          // Fall back to localStorage
+        }
       }
-    } else {
-      setComponents(DEFAULT_COMPONENTS[selectedBoard]);
-    }
-  }, [selectedBoard]);
+      if (!cancelled) {
+        setComponents(loadStoredLayout(selectedBoard));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [device?.deviceId, selectedBoard]);
 
-  const saveLayout = () => {
-    localStorage.setItem(`hf_circuit_${selectedBoard}`, JSON.stringify(components));
-    setIsSaved(true);
-    setTimeout(() => setIsSaved(false), 2000);
+  const handleBoardSwitch = (bKey: BoardType) => {
+    setSelectedBoard(bKey);
+    setComponents(loadStoredLayout(bKey));
+    setActiveConfigId(null);
+  };
+
+  // Pointer drag inside SVG viewBox (1000x640) without Framer Motion double-transform
+  useEffect(() => {
+    const handlePointerMove = (e: PointerEvent) => {
+      const drag = dragStateRef.current;
+      const svgEl = svgRef.current;
+      if (!drag || !svgEl) return;
+
+      const rect = svgEl.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+
+      const scaleX = 1000 / rect.width;
+      const scaleY = 640 / rect.height;
+
+      const dx = (e.clientX - drag.startClientX) * scaleX;
+      const dy = (e.clientY - drag.startClientY) * scaleY;
+
+      const nextPos = {
+        x: Math.max(20, Math.min(810, Math.round(drag.origPos.x + dx))),
+        y: Math.max(20, Math.min(540, Math.round(drag.origPos.y + dy))),
+      };
+
+      setComponents((prev) =>
+        prev.map((c) =>
+          c.instanceId === drag.instanceId ? { ...c, pos: nextPos } : c
+        )
+      );
+    };
+
+    const handlePointerUp = () => {
+      dragStateRef.current = null;
+    };
+
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    return () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+    };
+  }, []);
+
+  const saveLayout = async () => {
+    const json = JSON.stringify(components);
+    localStorage.setItem(`hf_circuit_${selectedBoard}`, json);
+    try {
+      if (device?.deviceId) {
+        const layoutKey = `${device.deviceId}_live_${selectedBoard}`;
+        await api.saveCircuitLayout(layoutKey, json, '[]');
+      }
+      setIsSaved(true);
+      showToast(`Saved ${selectedBoard.toUpperCase()} schematic layout`, 'success');
+      setTimeout(() => setIsSaved(false), 2000);
+    } catch {
+      setIsSaved(true);
+      showToast(`Saved ${selectedBoard.toUpperCase()} layout locally`, 'warning');
+      setTimeout(() => setIsSaved(false), 2000);
+    }
   };
 
   const resetLayout = () => {
     localStorage.removeItem(`hf_circuit_${selectedBoard}`);
     setComponents(DEFAULT_COMPONENTS[selectedBoard]);
+    showToast(`Reset ${selectedBoard.toUpperCase()} schematic to defaults`, 'info');
   };
 
   const addComponent = (type: PlacedComponent['type'], name: string) => {
@@ -206,10 +331,10 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
       (p) => p.pinType === 'gpio' && !components.some((c) => c.pinKey === p.id)
     );
     const newComp: PlacedComponent = {
-      instanceId: `c_${crypto.randomUUID()}`,
+      instanceId: nextLiveComponentId(),
       type,
       name,
-      pinKey: availablePin?.id || 'gpio-14',
+      pinKey: availablePin?.id || (selectedBoard === 'esp32' ? 'gpio-14' : 'd7'),
       pos: { x: 420, y: 40 },
     };
     setComponents((prev) => [...prev, newComp]);
@@ -221,61 +346,129 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
   };
 
   const updatePinKey = (instanceId: string, pinKey: string) => {
-    setComponents((prev) => prev.map((c) => (c.instanceId === instanceId ? { ...c, pinKey } : c)));
+    setComponents((prev) =>
+      prev.map((c) => (c.instanceId === instanceId ? { ...c, pinKey } : c))
+    );
   };
 
-  const updatePosition = (instanceId: string, pos: { x: number; y: number }) => {
-    setComponents((prev) => prev.map((c) => (c.instanceId === instanceId ? { ...c, pos } : c)));
-  };
-
-  // Helper to format telemetry readings
-  const getFormattedValue = (type: string) => {
-    if (!isOnline || !reading) return 'N/A';
+  const isTypeEnabled = (type: PlacedComponent['type']) => {
     switch (type) {
-      case 'ph': return `${reading.ph.toFixed(2)} pH`;
-      case 'tds': return `${Math.round(reading.tds)} ppm`;
-      case 'waterLevel': return `${Math.round(reading.waterLevel)}%`;
-      case 'do': return `${reading.dissolvedOxygen.toFixed(1)} mg/L`;
-      case 'pump': return reading.pumpState.toUpperCase();
-      case 'led': return reading.ledState.toUpperCase();
-      case 'dht22': return `${reading.ambientTemp.toFixed(1)}°C / ${Math.round(reading.humidity)}%`;
-      default: return 'ACTIVE';
+      case 'ph':
+        return isSensorEnabled(activeSensorsStr, 'ph');
+      case 'tds':
+        return isSensorEnabled(activeSensorsStr, 'tds');
+      case 'waterLevel':
+        return isSensorEnabled(activeSensorsStr, 'waterLevel');
+      case 'do':
+        return isSensorEnabled(activeSensorsStr, 'dissolvedOxygen');
+      case 'ds18b20':
+        return isSensorEnabled(activeSensorsStr, 'temperature');
+      case 'dht22':
+        return (
+          isSensorEnabled(activeSensorsStr, 'ambientTemp') ||
+          isSensorEnabled(activeSensorsStr, 'humidity')
+        );
+      default:
+        return true;
     }
   };
 
-  const getStatusColor = (type?: string) => {
-    if (!isOnline || !reading || !type) return { stroke: '#64748b', fill: '#1e293b', status: 'offline', text: 'text-slate-400' };
+  // Helper to format telemetry readings
+  const getFormattedValue = (type: PlacedComponent['type']) => {
+    if (!isOnline || !reading) return 'N/A';
+    if (!isTypeEnabled(type)) return 'DISABLED';
+    switch (type) {
+      case 'ph':
+        return `${reading.ph.toFixed(2)} pH`;
+      case 'tds':
+        return `${Math.round(reading.tds)} ppm`;
+      case 'waterLevel':
+        return `${Math.round(reading.waterLevel)}%`;
+      case 'do':
+        return `${reading.dissolvedOxygen.toFixed(1)} mg/L`;
+      case 'ds18b20':
+        return `${reading.temperature.toFixed(1)} °C`;
+      case 'pump':
+        return reading.pumpState.toUpperCase();
+      case 'led':
+        return reading.ledState.toUpperCase();
+      case 'dht22':
+        return `${reading.ambientTemp.toFixed(1)}°C / ${Math.round(reading.humidity)}%`;
+      default:
+        return 'ACTIVE';
+    }
+  };
+
+  const getStatusColor = (type?: PlacedComponent['type']) => {
+    if (!isOnline || !reading || !type)
+      return {
+        stroke: '#64748b',
+        fill: '#1e293b',
+        status: 'offline',
+        text: 'text-slate-400',
+      };
+
+    if (!isTypeEnabled(type)) {
+      return {
+        stroke: '#64748b',
+        fill: '#1e293b',
+        status: 'disabled',
+        text: 'text-slate-400',
+      };
+    }
 
     switch (type) {
       case 'ph':
-        if (reading.ph >= 5.5 && reading.ph <= 6.5) return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
-        if (reading.ph >= 5.0 && reading.ph <= 7.0) return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        if (reading.ph >= settings.phMin && reading.ph <= settings.phMax)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.ph >= settings.phMin - 0.5 && reading.ph <= settings.phMax + 0.5)
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
         return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
 
       case 'tds':
-        if (reading.tds >= 800 && reading.tds <= 1200) return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
-        if (reading.tds >= 600 && reading.tds <= 1500) return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        if (reading.tds >= settings.tdsMin && reading.tds <= settings.tdsMax)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.tds >= settings.tdsMin * 0.75 && reading.tds <= settings.tdsMax * 1.25)
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
         return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
 
       case 'waterLevel':
-        if (reading.waterLevel >= 50) return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
-        if (reading.waterLevel >= 20) return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        if (reading.waterLevel >= settings.waterLevelMin)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.waterLevel >= Math.max(20, settings.waterLevelMin * 0.5))
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
         return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
 
       case 'do':
-        if (reading.dissolvedOxygen >= 5) return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
-        if (reading.dissolvedOxygen >= 3) return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        if (reading.dissolvedOxygen >= 6.0)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.dissolvedOxygen >= 4.5)
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
+
+      case 'ds18b20':
+        if (reading.temperature >= settings.tempMin && reading.temperature <= settings.tempMax)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.temperature >= settings.tempMin - 3 && reading.temperature <= settings.tempMax + 3)
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
+        return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
+
+      case 'dht22':
+        if (reading.humidity >= settings.humidityMin && reading.humidity <= settings.humidityMax)
+          return { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' };
+        if (reading.humidity >= settings.humidityMin - 10 && reading.humidity <= settings.humidityMax + 10)
+          return { stroke: '#f97316', fill: '#c2410c', status: 'warning', text: 'text-amber-400' };
         return { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
 
       case 'pump':
         return reading.pumpState === 'on'
           ? { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' }
-          : { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
+          : { stroke: '#64748b', fill: '#1e293b', status: 'warning', text: 'text-slate-400' };
 
       case 'led':
         return reading.ledState === 'on'
-          ? { stroke: '#22c55e', fill: '#15803d', status: 'optimal', text: 'text-emerald-400' }
-          : { stroke: '#ef4444', fill: '#b91c1c', status: 'critical', text: 'text-rose-400' };
+          ? { stroke: '#f59e0b', fill: '#b45309', status: 'optimal', text: 'text-amber-300' }
+          : { stroke: '#64748b', fill: '#1e293b', status: 'warning', text: 'text-slate-400' };
 
       default:
         return { stroke: '#38bdf8', fill: '#0369a1', status: 'optimal', text: 'text-sky-400' };
@@ -300,8 +493,9 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
     return { x, y };
   };
 
-  // Power Rail Coordinates (VCC Red 5V, GND Black)
-  const vccPinPos = getPinCoords(board.vccPinId);
+  // Power Rail Coordinates (VCC Red 5V, Orange 3.3V, GND Black)
+  const vcc5vPinPos = getPinCoords(board.vccPinId);
+  const vcc3v3PinPos = getPinCoords(board.vcc3v3PinId);
   const gndPinPos = getPinCoords(board.gndPinId);
   const POWER_SUPPLY_POS = { x: 30, y: 260 };
 
@@ -311,17 +505,21 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
       <div className="w-full flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 mb-6 pb-4 border-b border-slate-800">
         <div>
           <div className="flex items-center gap-3">
-            <h2 className="text-2xl font-black tracking-tight text-white">Interactive Circuit Designer</h2>
+            <h2 className="text-2xl font-black tracking-tight text-white">
+              Interactive Circuit Designer
+            </h2>
             <span
               className={`px-3 py-1 rounded-full text-xs font-extrabold uppercase tracking-wider ${
-                isOnline ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20' : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
+                isOnline
+                  ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/20'
+                  : 'bg-rose-500/10 text-rose-400 border border-rose-500/20'
               }`}
             >
               {isOnline ? 'Live Telemetry' : 'Offline Mode'}
             </span>
           </div>
           <p className="text-slate-400 text-xs mt-1">
-            Drag components around, inspect 3-wire power rails (VCC 🔴, GND ⬛, Signal 🔵), and customize pin routing.
+            Drag components around, inspect 3.3V sensor vs 5V relay power rails, and customize GPIO pin routing.
           </p>
         </div>
 
@@ -332,7 +530,7 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
             {(Object.keys(BOARD_PROFILES) as BoardType[]).map((bKey) => (
               <button
                 key={bKey}
-                onClick={() => setSelectedBoard(bKey)}
+                onClick={() => handleBoardSwitch(bKey)}
                 className={`px-3 py-1.5 rounded-lg text-xs font-bold transition-all ${
                   selectedBoard === bKey
                     ? 'bg-emerald-500 text-slate-950 shadow-md font-black'
@@ -349,7 +547,11 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
             onClick={saveLayout}
             className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-sky-500/10 text-sky-400 border border-sky-500/30 text-xs font-bold hover:bg-sky-500/20 transition-all"
           >
-            {isSaved ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Save className="w-3.5 h-3.5" />}
+            {isSaved ? (
+              <Check className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <Save className="w-3.5 h-3.5" />
+            )}
             {isSaved ? 'Saved!' : 'Save Layout'}
           </button>
 
@@ -386,7 +588,7 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
 
       {/* Interactive SVG Canvas */}
       <div className="relative w-full aspect-[16/10] overflow-hidden bg-slate-950 rounded-2xl border border-slate-800/80 p-2 shadow-inner">
-        <svg viewBox="0 0 1000 640" className="w-full h-full select-none">
+        <svg ref={svgRef} viewBox="0 0 1000 640" className="w-full h-full select-none">
           {/* Circuit Grid Background */}
           <defs>
             <pattern id="designer-grid" width="20" height="20" patternUnits="userSpaceOnUse">
@@ -399,19 +601,68 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
           {/* EXTERNAL POWER SUPPLY MODULE (5V 2A ADAPTER) */}
           {/* ========================================== */}
           <g id="power-supply">
-            <rect x={POWER_SUPPLY_POS.x} y={POWER_SUPPLY_POS.y} width="120" height="120" rx="12" fill="#0f172a" stroke="#dc2626" strokeWidth="3" />
-            <circle cx={POWER_SUPPLY_POS.x + 60} cy={POWER_SUPPLY_POS.y + 40} r="18" fill="#991b1b" />
-            <Power className="w-5 h-5 text-white" x={POWER_SUPPLY_POS.x + 50} y={POWER_SUPPLY_POS.y + 30} />
-            <text x={POWER_SUPPLY_POS.x + 60} y={POWER_SUPPLY_POS.y + 78} fill="#f8fafc" fontSize="12" fontFamily="sans-serif" fontWeight="900" textAnchor="middle">
+            <rect
+              x={POWER_SUPPLY_POS.x}
+              y={POWER_SUPPLY_POS.y}
+              width="120"
+              height="120"
+              rx="12"
+              fill="#0f172a"
+              stroke="#dc2626"
+              strokeWidth="3"
+            />
+            <circle
+              cx={POWER_SUPPLY_POS.x + 60}
+              cy={POWER_SUPPLY_POS.y + 40}
+              r="18"
+              fill="#991b1b"
+            />
+            <Power
+              className="w-5 h-5 text-white"
+              x={POWER_SUPPLY_POS.x + 50}
+              y={POWER_SUPPLY_POS.y + 30}
+            />
+            <text
+              x={POWER_SUPPLY_POS.x + 60}
+              y={POWER_SUPPLY_POS.y + 78}
+              fill="#f8fafc"
+              fontSize="12"
+              fontFamily="sans-serif"
+              fontWeight="900"
+              textAnchor="middle"
+            >
               5V 2A POWER
             </text>
-            <text x={POWER_SUPPLY_POS.x + 60} y={POWER_SUPPLY_POS.y + 95} fill="#ef4444" fontSize="10" fontFamily="monospace" textAnchor="middle" fontWeight="bold">
+            <text
+              x={POWER_SUPPLY_POS.x + 60}
+              y={POWER_SUPPLY_POS.y + 95}
+              fill="#ef4444"
+              fontSize="10"
+              fontFamily="monospace"
+              textAnchor="middle"
+              fontWeight="bold"
+            >
               MAINS INPUT
             </text>
 
             {/* Main Power Wires to MCU Board */}
-            <path d={`M ${POWER_SUPPLY_POS.x + 120} ${POWER_SUPPLY_POS.y + 40} L ${vccPinPos.x} ${POWER_SUPPLY_POS.y + 40} L ${vccPinPos.x} ${vccPinPos.y}`} stroke="#ef4444" strokeWidth="4" fill="none" strokeDasharray="6 3" />
-            <path d={`M ${POWER_SUPPLY_POS.x + 120} ${POWER_SUPPLY_POS.y + 80} L ${gndPinPos.x} ${POWER_SUPPLY_POS.y + 80} L ${gndPinPos.x} ${gndPinPos.y}`} stroke="#334155" strokeWidth="4" fill="none" />
+            <path
+              d={`M ${POWER_SUPPLY_POS.x + 120} ${POWER_SUPPLY_POS.y + 40} L ${vcc5vPinPos.x} ${
+                POWER_SUPPLY_POS.y + 40
+              } L ${vcc5vPinPos.x} ${vcc5vPinPos.y}`}
+              stroke="#ef4444"
+              strokeWidth="4"
+              fill="none"
+              strokeDasharray="6 3"
+            />
+            <path
+              d={`M ${POWER_SUPPLY_POS.x + 120} ${POWER_SUPPLY_POS.y + 80} L ${gndPinPos.x} ${
+                POWER_SUPPLY_POS.y + 80
+              } L ${gndPinPos.x} ${gndPinPos.y}`}
+              stroke="#334155"
+              strokeWidth="4"
+              fill="none"
+            />
           </g>
 
           {/* ========================================== */}
@@ -420,6 +671,9 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
           {components.map((comp) => {
             const signalPinPos = getPinCoords(comp.pinKey);
             const statusInfo = getStatusColor(comp.type);
+            const uses5V = FIVE_VOLT_TYPES.has(comp.type);
+            const compVccPos = uses5V ? vcc5vPinPos : vcc3v3PinPos;
+            const vccStroke = uses5V ? '#ef4444' : '#f97316';
 
             // Component connection terminals
             const cardConnX = comp.pos.x + 85;
@@ -430,19 +684,37 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
             const midYSignal = isTop ? signalPinPos.y - 30 : signalPinPos.y + 30;
             const signalPathD = `M ${signalPinPos.x} ${signalPinPos.y} L ${signalPinPos.x} ${midYSignal} L ${cardConnX} ${midYSignal} L ${cardConnX} ${cardConnY}`;
 
-            // 2. VCC POWER WIRE (🔴 Red Wire offset by -8px)
-            const vccPathD = `M ${vccPinPos.x} ${vccPinPos.y} L ${vccPinPos.x} ${midYSignal - 6} L ${cardConnX - 10} ${midYSignal - 6} L ${cardConnX - 10} ${cardConnY}`;
+            // 2. VCC POWER WIRE (5V Red for relays, 3.3V Orange for analog/digital sensors)
+            const vccPathD = `M ${compVccPos.x} ${compVccPos.y} L ${compVccPos.x} ${
+              midYSignal - 6
+            } L ${cardConnX - 10} ${midYSignal - 6} L ${cardConnX - 10} ${cardConnY}`;
 
-            // 3. GND POWER WIRE (⬛ Dark Gray Wire offset by +8px)
-            const gndPathD = `M ${gndPinPos.x} ${gndPinPos.y} L ${gndPinPos.x} ${midYSignal + 6} L ${cardConnX + 10} ${midYSignal + 6} L ${cardConnX + 10} ${cardConnY}`;
+            // 3. GND POWER WIRE
+            const gndPathD = `M ${gndPinPos.x} ${gndPinPos.y} L ${gndPinPos.x} ${
+              midYSignal + 6
+            } L ${cardConnX + 10} ${midYSignal + 6} L ${cardConnX + 10} ${cardConnY}`;
 
             return (
               <g key={`wires-${comp.instanceId}`}>
-                {/* VCC Red Wire */}
-                <path d={vccPathD} stroke="#ef4444" strokeWidth="2" fill="none" opacity="0.75" />
-                
+                {/* VCC Wire (3.3V Sensors or 5V Relay) */}
+                {comp.type !== 'led' && (
+                  <path
+                    d={vccPathD}
+                    stroke={vccStroke}
+                    strokeWidth="2"
+                    fill="none"
+                    opacity="0.78"
+                  />
+                )}
+
                 {/* GND Dark Wire */}
-                <path d={gndPathD} stroke="#334155" strokeWidth="2" fill="none" opacity="0.9" />
+                <path
+                  d={gndPathD}
+                  stroke="#334155"
+                  strokeWidth="2"
+                  fill="none"
+                  opacity="0.9"
+                />
 
                 {/* Signal Wire (Thicker with pulse) */}
                 <motion.path
@@ -454,7 +726,7 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
                   strokeLinejoin="round"
                   initial={{ pathLength: 0 }}
                   animate={{ pathLength: 1 }}
-                  transition={{ duration: 0.5 }}
+                  transition={{ duration: 0.4 }}
                 />
 
                 {/* Signal Flow Pulse Animation */}
@@ -480,28 +752,109 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
           {/* HORIZONTAL MCU BOARD FOOTPRINT */}
           {/* ========================================== */}
           <g id="mcu-board-main">
-            <rect x={BOARD_X} y={BOARD_Y} width={BOARD_W} height={BOARD_H} rx="14" fill="#090d16" stroke="#334155" strokeWidth="4" />
-            
+            <rect
+              x={BOARD_X}
+              y={BOARD_Y}
+              width={BOARD_W}
+              height={BOARD_H}
+              rx="14"
+              fill="#090d16"
+              stroke="#334155"
+              strokeWidth="4"
+            />
+
             {/* Micro USB Port */}
-            <rect x={BOARD_X - 22} y={BOARD_Y + 55} width="22" height="70" rx="4" fill="#475569" stroke="#334155" strokeWidth="2" />
-            <rect x={BOARD_X - 16} y={BOARD_Y + 65} width="16" height="50" rx="2" fill="#0f172a" />
+            <rect
+              x={BOARD_X - 22}
+              y={BOARD_Y + 55}
+              width="22"
+              height="70"
+              rx="4"
+              fill="#475569"
+              stroke="#334155"
+              strokeWidth="2"
+            />
+            <rect
+              x={BOARD_X - 16}
+              y={BOARD_Y + 65}
+              width="16"
+              height="50"
+              rx="2"
+              fill="#0f172a"
+            />
 
             {/* PCB Antenna */}
-            <rect x={BOARD_X + BOARD_W - 40} y={BOARD_Y + 30} width="30" height="120" rx="4" fill="#020617" />
-            <path d={`M ${BOARD_X + BOARD_W - 25} 40 Q ${BOARD_X + BOARD_W - 35} 55 ${BOARD_X + BOARD_W - 25} 70 T ${BOARD_X + BOARD_W - 25} 100 T ${BOARD_X + BOARD_W - 25} 130`} stroke="#f59e0b" strokeWidth="2" fill="none" />
+            <rect
+              x={BOARD_X + BOARD_W - 40}
+              y={BOARD_Y + 30}
+              width="30"
+              height="120"
+              rx="4"
+              fill="#020617"
+            />
+            <path
+              d={`M ${BOARD_X + BOARD_W - 25} ${BOARD_Y + 40} Q ${
+                BOARD_X + BOARD_W - 35
+              } ${BOARD_Y + 55} ${BOARD_X + BOARD_W - 25} ${BOARD_Y + 70} T ${
+                BOARD_X + BOARD_W - 25
+              } ${BOARD_Y + 100} T ${BOARD_X + BOARD_W - 25} ${BOARD_Y + 130}`}
+              stroke="#f59e0b"
+              strokeWidth="2"
+              fill="none"
+            />
 
             {/* Metal Chip Shield */}
-            <rect x={BOARD_X + 180} y={BOARD_Y + 25} width="200" height="130" rx="8" fill="#1e293b" stroke="#475569" strokeWidth="2" />
-            <text x={BOARD_X + 280} y={BOARD_Y + 85} fill="#f8fafc" fontSize="16" fontFamily="monospace" fontWeight="900" textAnchor="middle">
+            <rect
+              x={BOARD_X + 180}
+              y={BOARD_Y + 25}
+              width="200"
+              height="130"
+              rx="8"
+              fill="#1e293b"
+              stroke="#475569"
+              strokeWidth="2"
+            />
+            <text
+              x={BOARD_X + 280}
+              y={BOARD_Y + 85}
+              fill="#f8fafc"
+              fontSize="16"
+              fontFamily="monospace"
+              fontWeight="900"
+              textAnchor="middle"
+            >
               {board.chipLabel}
             </text>
-            <text x={BOARD_X + 280} y={BOARD_Y + 110} fill="#94a3b8" fontSize="11" fontFamily="sans-serif" textAnchor="middle" fontWeight="500">
+            <text
+              x={BOARD_X + 280}
+              y={BOARD_Y + 110}
+              fill="#94a3b8"
+              fontSize="11"
+              fontFamily="sans-serif"
+              textAnchor="middle"
+              fontWeight="500"
+            >
               {board.subLabel}
             </text>
 
             {/* Power LED */}
-            <circle cx={BOARD_X + 40} cy={BOARD_Y + 35} r="5" fill={isOnline ? '#22c55e' : '#ef4444'} className="animate-pulse" />
-            <text x={BOARD_X + 52} y={BOARD_Y + 39} fill="#94a3b8" fontSize="10" fontFamily="monospace" fontWeight="bold">PWR</text>
+            <circle
+              cx={BOARD_X + 40}
+              cy={BOARD_Y + 35}
+              r="5"
+              fill={isOnline ? '#22c55e' : '#ef4444'}
+              className={isOnline ? 'animate-pulse' : ''}
+            />
+            <text
+              x={BOARD_X + 52}
+              y={BOARD_Y + 39}
+              fill="#94a3b8"
+              fontSize="10"
+              fontFamily="monospace"
+              fontWeight="bold"
+            >
+              PWR
+            </text>
           </g>
 
           {/* Pin Headers & Labels */}
@@ -510,6 +863,7 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
             const isAssigned = components.some((c) => c.pinKey === pin.id);
             const isPowerPin = pin.pinType === 'power';
             const isGndPin = pin.pinType === 'gnd';
+            const isControlPin = pin.pinType === 'control';
 
             return (
               <g key={`pin-header-${pin.id}`}>
@@ -519,17 +873,43 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
                   width="14"
                   height="14"
                   rx="3"
-                  fill={isPowerPin ? '#ef4444' : isGndPin ? '#334155' : isAssigned ? '#0284c7' : '#1e293b'}
-                  stroke={isAssigned ? '#38bdf8' : '#334155'}
+                  fill={
+                    isPowerPin
+                      ? '#ef4444'
+                      : isGndPin
+                      ? '#334155'
+                      : isControlPin
+                      ? '#78350f'
+                      : isAssigned
+                      ? '#0284c7'
+                      : '#1e293b'
+                  }
+                  stroke={
+                    isAssigned
+                      ? '#38bdf8'
+                      : isControlPin
+                      ? '#f59e0b'
+                      : '#334155'
+                  }
                   strokeWidth="2"
                 />
                 <text
                   x={pos.x}
                   y={pin.row === 'top' ? pos.y + 22 : pos.y - 12}
-                  fill={isPowerPin ? '#f87171' : isGndPin ? '#94a3b8' : isAssigned ? '#38bdf8' : '#64748b'}
+                  fill={
+                    isPowerPin
+                      ? '#f87171'
+                      : isGndPin
+                      ? '#94a3b8'
+                      : isControlPin
+                      ? '#fbbf24'
+                      : isAssigned
+                      ? '#38bdf8'
+                      : '#64748b'
+                  }
                   fontSize="11"
                   fontFamily="monospace"
-                  fontWeight={isAssigned || isPowerPin ? 'bold' : 'normal'}
+                  fontWeight={isAssigned || isPowerPin || isControlPin ? 'bold' : 'normal'}
                   textAnchor="middle"
                 >
                   {pin.label}
@@ -539,14 +919,16 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
           })}
 
           {/* ========================================== */}
-          {/* DRAGGABLE COMPONENT CARDS */}
+          {/* DRAGGABLE COMPONENT CARDS (Pointer Drag)   */}
           {/* ========================================== */}
           {components.map((comp) => {
             const statusInfo = getStatusColor(comp.type);
             const liveVal = getFormattedValue(comp.type);
             const matchingTypeObj = COMPONENT_TYPES.find((t) => t.type === comp.type);
             const Icon = matchingTypeObj?.icon || Activity;
-            const availablePins = [...board.topPins, ...board.bottomPins].filter((p) => p.pinType === 'gpio');
+            const availablePins = [...board.topPins, ...board.bottomPins].filter(
+              (p) => p.pinType === 'gpio'
+            );
 
             return (
               <foreignObject
@@ -557,16 +939,17 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
                 height="84"
                 className="overflow-visible cursor-grab active:cursor-grabbing"
               >
-                <motion.div
-                  drag
-                  dragMomentum={false}
-                  onDragEnd={(_, info) => {
-                    updatePosition(comp.instanceId, {
-                      x: Math.max(20, Math.min(810, comp.pos.x + info.offset.x)),
-                      y: Math.max(20, Math.min(540, comp.pos.y + info.offset.y)),
-                    });
+                <div
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    dragStateRef.current = {
+                      instanceId: comp.instanceId,
+                      startClientX: e.clientX,
+                      startClientY: e.clientY,
+                      origPos: { ...comp.pos },
+                    };
                   }}
-                  className={`w-full h-full p-2.5 rounded-2xl bg-slate-900/95 backdrop-blur-md border-2 shadow-2xl flex flex-col justify-between transition-all ${
+                  className={`w-full h-full p-2.5 rounded-2xl bg-slate-900/95 backdrop-blur-md border-2 shadow-2xl flex flex-col justify-between transition-colors ${
                     statusInfo.status === 'optimal'
                       ? 'border-emerald-500/60 shadow-emerald-500/10'
                       : statusInfo.status === 'warning'
@@ -582,12 +965,21 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
                       <div className={`p-1 rounded-lg bg-slate-800 ${statusInfo.text} shrink-0`}>
                         <Icon className="w-3.5 h-3.5" />
                       </div>
-                      <span className="text-[11px] font-bold text-slate-200 truncate">{comp.name}</span>
+                      <span className="text-[11px] font-bold text-slate-200 truncate">
+                        {comp.name}
+                      </span>
                     </div>
 
-                    <div className="flex items-center gap-1">
+                    <div
+                      className="flex items-center gap-1"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
                       <button
-                        onClick={() => setActiveConfigId(activeConfigId === comp.instanceId ? null : comp.instanceId)}
+                        onClick={() =>
+                          setActiveConfigId(
+                            activeConfigId === comp.instanceId ? null : comp.instanceId
+                          )
+                        }
                         className="p-1 text-slate-400 hover:text-sky-400 transition-colors"
                         title="Configure Pin"
                       >
@@ -605,7 +997,10 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
 
                   {/* Pin Selection Dropdown or Live Reading */}
                   {activeConfigId === comp.instanceId ? (
-                    <div className="mt-1">
+                    <div
+                      className="mt-1"
+                      onPointerDown={(e) => e.stopPropagation()}
+                    >
                       <select
                         value={comp.pinKey}
                         onChange={(e) => updatePinKey(comp.instanceId, e.target.value)}
@@ -621,12 +1016,16 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
                   ) : (
                     <div className="flex items-baseline justify-between mt-1 pt-1 border-t border-slate-800/80">
                       <span className="text-[10px] font-mono text-sky-400 font-bold">
-                        {board.topPins.concat(board.bottomPins).find((p) => p.id === comp.pinKey)?.label || comp.pinKey}
+                        {board.topPins
+                          .concat(board.bottomPins)
+                          .find((p) => p.id === comp.pinKey)?.label || comp.pinKey}
                       </span>
-                      <span className={`text-xs font-black tracking-tight ${statusInfo.text}`}>{liveVal}</span>
+                      <span className={`text-xs font-black tracking-tight ${statusInfo.text}`}>
+                        {liveVal}
+                      </span>
                     </div>
                   )}
-                </motion.div>
+                </div>
               </foreignObject>
             );
           })}
@@ -635,17 +1034,21 @@ export default function LiveCircuitBoard({ device }: LiveCircuitBoardProps) {
 
       {/* Wiring Legend */}
       <div className="w-full flex flex-wrap items-center justify-between gap-4 mt-6 p-4 bg-slate-950 border border-slate-800 rounded-2xl">
-        <div className="flex items-center gap-6">
+        <div className="flex flex-wrap items-center gap-6">
           <div className="flex items-center gap-2">
-            <span className="w-4 h-1 bg-rose-500 rounded-full"></span>
-            <span className="text-xs text-slate-300 font-medium">🔴 VCC 5V Power Rail</span>
+            <span className="w-4 h-1 bg-orange-500 rounded-full" />
+            <span className="text-xs text-slate-300 font-medium">🟠 3.3V Sensor VCC Rail</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-4 h-1 bg-slate-600 rounded-full"></span>
+            <span className="w-4 h-1 bg-rose-500 rounded-full" />
+            <span className="text-xs text-slate-300 font-medium">🔴 5V Relay VIN Rail</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <span className="w-4 h-1 bg-slate-600 rounded-full" />
             <span className="text-xs text-slate-300 font-medium">⬛ GND Ground Rail</span>
           </div>
           <div className="flex items-center gap-2">
-            <span className="w-4 h-1 bg-sky-400 rounded-full"></span>
+            <span className="w-4 h-1 bg-sky-400 rounded-full" />
             <span className="text-xs text-slate-300 font-medium">🔵 Signal Data Wire</span>
           </div>
         </div>
