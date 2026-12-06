@@ -20,6 +20,7 @@
 #include <ArduinoJson.h> // Install via Library Manager (Benoit Blanchon v6+)
 #include <HTTPClient.h>
 #include <WiFi.h>
+#include <WiFiClientSecure.h>
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
@@ -31,16 +32,19 @@
 // ==========================================
 // NETWORK & CONFIGURATION CONSTANTS
 // ==========================================
-const char *ssid = "Airtel_HEATROW";
+const char *ssid = "Airtel_HEATHROW";
 const char *password = "Airtel@123";
 const char *serverURL =
-    "http://192.168.200.194:5119/api"; // Replace with your backend host LAN IP!
+    "https://hydroflow-iot-01-c5caauatftf6hmgh.australiaeast-01.azurewebsites.net/api"; // Local LAN IP, or Azure HTTPS e.g. "https://<your-app>.azurewebsites.net/api"
 const char *deviceId = "ESP32_001";    // NFT, DWC, Drip, or Aeroponics System Node
 
-const uint16_t HTTP_TIMEOUT = 1500; // Fail-fast HTTP connect & read timeout (ms)
+const uint16_t HTTP_TIMEOUT = 1500;  // Fail-fast local HTTP connect & read timeout (ms)
+const uint16_t HTTPS_TIMEOUT = 5000; // TLS handshake + read timeout for Azure App Service (ms)
 
-// Persistent TCP client for HTTP keep-alive reuse (avoids handshake lag)
+// Persistent TCP clients for HTTP / HTTPS keep-alive reuse
 WiFiClient netClient;
+WiFiClientSecure secureNetClient;
+bool secureClientInitialized = false;
 
 // ==========================================
 // CONNECTED SENSOR FLAGS (set true when physically wired)
@@ -302,12 +306,26 @@ void urlEncode(const char *src, char *dst, size_t dstSize) {
 }
 
 bool beginHttpClient(HTTPClient &http, const char *url) {
-  if (!http.begin(netClient, url)) {
-    return false;
+  bool isHttps = (strncasecmp(url, "https://", 8) == 0);
+  if (isHttps) {
+    if (!secureClientInitialized) {
+      // Allows HTTPS to Azure App Service without pinning a rotating leaf cert.
+      // For strict TLS pinning, replace setInsecure() with setCACert(AZURE_ROOT_CA).
+      secureNetClient.setInsecure();
+      secureClientInitialized = true;
+    }
+    if (!http.begin(secureNetClient, url)) {
+      return false;
+    }
+  } else {
+    if (!http.begin(netClient, url)) {
+      return false;
+    }
   }
+  uint16_t timeoutMs = isHttps ? HTTPS_TIMEOUT : HTTP_TIMEOUT;
   http.setReuse(true);
-  http.setConnectTimeout(HTTP_TIMEOUT);
-  http.setTimeout(HTTP_TIMEOUT);
+  http.setConnectTimeout(timeoutMs);
+  http.setTimeout(timeoutMs);
   return true;
 }
 

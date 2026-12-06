@@ -28,10 +28,31 @@ import {
   generateReadingAtTime,
 } from './mock-data';
 
-const DEFAULT_BACKEND_URL = 'http://localhost:5119';
+const FALLBACK_BACKEND_URL = 'http://localhost:5119';
+
+function isLocalhostHost(hostname: string): boolean {
+  return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+}
+
+export function getDefaultBackendUrl(): string {
+  const envUrl = (process.env.NEXT_PUBLIC_API_URL || '').trim();
+  if (envUrl) {
+    return envUrl;
+  }
+  if (typeof window !== 'undefined' && window.location?.origin) {
+    // When running Next.js dev server on port 3000 (including LAN phone access),
+    // target the ASP.NET Core backend on port 5119 on the same host.
+    if (window.location.port === '3000') {
+      return `${window.location.protocol}//${window.location.hostname}:5119`;
+    }
+    // Unified hosting (Azure App Service / ASP.NET Core wwwroot): same origin.
+    return window.location.origin;
+  }
+  return FALLBACK_BACKEND_URL;
+}
 
 export const DEFAULT_SETTINGS: SystemSettings = {
-  backendUrl: DEFAULT_BACKEND_URL,
+  backendUrl: FALLBACK_BACKEND_URL,
   useMock: false,
   calibrationPhOffset: 0.0,
   calibrationTdsFactor: 1.0,
@@ -47,13 +68,32 @@ export const DEFAULT_SETTINGS: SystemSettings = {
 };
 
 export function normalizeBaseUrl(rawUrl?: string | null): string {
+  const fallback = getDefaultBackendUrl();
   const candidate = (rawUrl || '').trim();
-  if (!candidate) return DEFAULT_BACKEND_URL;
+  if (!candidate) return fallback;
   let cleaned = candidate.replace(/\/+$/, '');
   if (cleaned.toLowerCase().endsWith('/api')) {
     cleaned = cleaned.slice(0, -4).replace(/\/+$/, '');
   }
-  return cleaned || DEFAULT_BACKEND_URL;
+  return cleaned || fallback;
+}
+
+function resolveStoredBackendUrl(storedUrl?: string | null): string {
+  const candidate = (storedUrl || '').trim();
+  if (!candidate) {
+    return normalizeBaseUrl(getDefaultBackendUrl());
+  }
+  if (typeof window !== 'undefined' && !isLocalhostHost(window.location.hostname)) {
+    try {
+      const parsed = new URL(candidate);
+      if (isLocalhostHost(parsed.hostname)) {
+        return normalizeBaseUrl(getDefaultBackendUrl());
+      }
+    } catch {
+      return normalizeBaseUrl(getDefaultBackendUrl());
+    }
+  }
+  return normalizeBaseUrl(candidate);
 }
 
 export function getUseMock(): boolean {
@@ -80,14 +120,14 @@ export function getBaseUrl(): string {
       try {
         const parsed = JSON.parse(raw);
         if (typeof parsed?.backendUrl === 'string' && parsed.backendUrl.trim()) {
-          return normalizeBaseUrl(parsed.backendUrl);
+          return resolveStoredBackendUrl(parsed.backendUrl);
         }
       } catch {
         // Ignore malformed settings JSON
       }
     }
   }
-  return normalizeBaseUrl(process.env.NEXT_PUBLIC_API_URL || DEFAULT_BACKEND_URL);
+  return normalizeBaseUrl(getDefaultBackendUrl());
 }
 
 export function normalizeDevice(d: Partial<Device> & { deviceId: string }): Device {
@@ -582,9 +622,7 @@ export function getSettings(): SystemSettings {
       typeof stored?.useMock === 'boolean'
         ? stored.useMock
         : process.env.NEXT_PUBLIC_USE_MOCK === 'true',
-    backendUrl: normalizeBaseUrl(
-      stored?.backendUrl || process.env.NEXT_PUBLIC_API_URL || DEFAULT_BACKEND_URL
-    ),
+    backendUrl: resolveStoredBackendUrl(stored?.backendUrl),
   };
   return merged;
 }

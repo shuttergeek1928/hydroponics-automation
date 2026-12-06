@@ -25,6 +25,8 @@ desktop.ini
 [Oo]bj/
 [Oo]ut/
 publish/
+deploy-package.zip
+iot-backend/wwwroot/
 .ekst/
 *.log
 *.apibuildstate
