@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Provisions Azure SQL Database + a single Azure App Service (hosting both Next.js UI & .NET 10 Backend)
     and deploys HydroFlow in one command.

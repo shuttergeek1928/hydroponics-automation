@@ -32,10 +32,10 @@
 // ==========================================
 // NETWORK & CONFIGURATION CONSTANTS
 // ==========================================
-const char *ssid = "Airtel_HEATROW";
+const char *ssid = "Airtel_HEATHROW";
 const char *password = "Airtel@123";
 const char *serverURL =
-    "http://192.168.200.194:5119/api"; // Local LAN IP, or Azure HTTPS e.g. "https://<your-app>.azurewebsites.net/api"
+    "https://hydroflow-iot-01-c5caauatftf6hmgh.australiaeast-01.azurewebsites.net/api"; // Local LAN IP, or Azure HTTPS e.g. "https://<your-app>.azurewebsites.net/api"
 const char *deviceId = "ESP32_001";    // NFT, DWC, Drip, or Aeroponics System Node
 
 const uint16_t HTTP_TIMEOUT = 1500;  // Fail-fast local HTTP connect & read timeout (ms)
