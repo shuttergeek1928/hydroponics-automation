@@ -82,8 +82,9 @@ Open your newly created **Web App** in Azure Portal and configure:
    - **Type:** `SQLAzure`
    - Click **Apply**, then **Confirm**.
 2. **App Settings (Environment):**
-   - Stay in **Settings -> Environment variables** -> **App settings** tab -> click **+ Add**.
-   - **Name:** `ASPNETCORE_ENVIRONMENT` | **Value:** `Production`
+   - Stay in **Settings -> Environment variables** -> **App settings** tab -> click **+ Add** for each:
+     - **Name:** `ASPNETCORE_ENVIRONMENT` | **Value:** `Production`
+     - **Name:** `SCM_DO_BUILD_DURING_DEPLOYMENT` | **Value:** `false` *(tells Linux Kudu to extract your pre-built zip directly instead of running Oryx source build)*
    - Click **Apply**, then **Confirm**.
 3. **General Settings (WebSockets & Always On):**
    - Go to **Settings -> Configuration** -> **General settings** tab:

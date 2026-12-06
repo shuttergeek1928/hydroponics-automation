@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     Provisions Azure SQL Database + a single Azure App Service (hosting both Next.js UI & .NET 10 Backend)
     and deploys HydroFlow in one command.
@@ -128,7 +128,7 @@ if (-not $SkipProvisioning) {
     az webapp config appsettings set `
         --resource-group $ResourceGroup `
         --name $AppName `
-        --settings ASPNETCORE_ENVIRONMENT="Production" `
+        --settings ASPNETCORE_ENVIRONMENT="Production" SCM_DO_BUILD_DURING_DEPLOYMENT="false" `
         --output none
 
     # Enable WebSockets (required for SignalR real-time updates) and Health Check
