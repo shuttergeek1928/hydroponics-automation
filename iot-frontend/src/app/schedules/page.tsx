@@ -154,6 +154,13 @@ export default function SchedulesPage() {
           </p>
         </div>
       ) : (
+        schedules.length === 0 ? (
+          <div className="text-center py-20 bg-white rounded-3xl border border-border">
+            <Calendar className="w-12 h-12 text-text-muted mx-auto mb-4" />
+            <p className="text-lg font-bold text-text">No automation rules yet</p>
+            <p className="text-xs text-text-muted mt-1">Use &quot;Add Custom Rule&quot; to schedule watering or lighting.</p>
+          </div>
+        ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {schedules.map((schedule) => {
             const Icon = getIcon(schedule.type);
@@ -265,11 +272,19 @@ export default function SchedulesPage() {
                 <div className="flex items-center gap-2 text-[10px] text-text-muted font-semibold border-t border-border/40 pt-4 mt-auto">
                   <Calendar className="w-3.5 h-3.5 text-text-muted" />
                   <span>Runs daily automatically</span>
+                  <button
+                    onClick={() => handleDelete(schedule.id, schedule.name)}
+                    aria-label={`Delete ${schedule.name}`}
+                    className="ml-auto p-1.5 rounded-lg hover:bg-red-50 text-text-muted hover:text-red-600 transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               </motion.div>
             );
           })}
         </div>
+        )
       )}
 
       {/* Add Custom Schedule Dialog Modal */}

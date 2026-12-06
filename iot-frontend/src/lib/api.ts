@@ -102,10 +102,17 @@ export function normalizeDevice(d: Partial<Device> & { deviceId: string }): Devi
     macAddress: d.macAddress,
     firmwareVersion: d.firmwareVersion,
     activeSensors: d.activeSensors,
-    lastSeen: d.lastSeen || new Date().toISOString(),
+    lastSeen: toIso(d.lastSeen),
     createdAt: d.createdAt,
-    sensorReadings: Array.isArray(d.sensorReadings) ? d.sensorReadings : [],
-    commands: Array.isArray(d.commands) ? d.commands : [],
+    sensorReadings: Array.isArray(d.sensorReadings)
+      ? d.sensorReadings
+          .map(normalizeReading)
+          .sort(
+            (a, b) =>
+              new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
+          )
+      : [],
+    commands: Array.isArray(d.commands) ? d.commands.map(normalizeCommand) : [],
   };
 }
 
@@ -133,6 +140,37 @@ async function apiFetch<T>(path: string, options?: RequestInit): Promise<T> {
   }
   return JSON.parse(text) as T;
 }
+
+// The backend stores UTC timestamps but serializes them without a "Z" suffix,
+// which browsers would otherwise parse as local time.
+function toIso(value?: string | null): string {
+  if (!value) return new Date().toISOString();
+  return /(Z|[+-]\d{2}:?\d{2})$/.test(value) ? value : `${value}Z`;
+}
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+function normalizeReading(r: any): SensorReading {
+  return {
+    ...r,
+    id: String(r.id),
+    timestamp: toIso(r.timestamp),
+    moisture: r.moisture ?? r.sensorValue,
+    pumpState: r.pumpState === 'on' ? 'on' : 'off',
+    ledState: r.ledState === 'on' ? 'on' : 'off',
+  };
+}
+
+function normalizeCommand(c: any): DeviceCommand {
+  return {
+    ...c,
+    id: String(c.id),
+    createdAt: toIso(c.createdAt),
+    executedAt: c.executedAt ? toIso(c.executedAt) : undefined,
+  };
+}
+
+/* eslint-enable @typescript-eslint/no-explicit-any */
+
 
 // Initialize LocalStorage Mock Database
 function initMockDb() {
@@ -626,7 +664,14 @@ export async function getSystemStats(): Promise<SystemStats> {
       averageDissolvedOxygen: avg(validDo),
     };
   }
-  return apiFetch<SystemStats>('/api/stats');
+  const raw = await apiFetch<Record<string, number | null>>('/api/stats');
+  return {
+    ...raw,
+    averagePh: raw.averagePh ?? 0,
+    averageTds: raw.averageTds ?? 0,
+    averageWaterTemp: raw.averageWaterTemp ?? 0,
+    averageDissolvedOxygen: raw.averageDissolvedOxygen ?? 0
+  } as SystemStats;
 }
 
 export function generateCsvExport(device: Device): string {

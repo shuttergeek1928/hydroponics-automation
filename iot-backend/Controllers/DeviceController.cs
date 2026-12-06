@@ -74,5 +74,6 @@ namespace IoTBackend.Controllers
             if (!deleted) return NotFound();
             return NoContent();
         }
+
     }
 }

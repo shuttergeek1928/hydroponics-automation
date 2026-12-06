@@ -282,7 +282,7 @@ export default function Sidebar({
           })}
         </nav>
 
-        {/* Active System Indicator */}
+        {/* Live System Indicator */}
         <div className="px-3 py-2 border-t border-border">
           {isCollapsed ? (
             <div className="flex justify-center py-2 group relative">

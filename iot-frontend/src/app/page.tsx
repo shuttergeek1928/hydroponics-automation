@@ -263,7 +263,9 @@ export default function DashboardHome() {
                   {systemHealth === "critical"
                     ? "One or more sensors are breaching dangerous operating thresholds. Act immediately."
                     : systemHealth === "warning"
-                    ? "Some metrics have drifted outside ideal cultivation parameters."
+                    ? onlineDevices.length === 0
+                      ? "No controllers are reporting. Check device power and network connectivity."
+                      : "Some metrics have drifted outside ideal cultivation parameters."
                     : `${onlineDevices.length} of ${devices.length} IoT controllers online. Continuous flow systems working normally.`}
                 </p>
               </div>
@@ -652,7 +654,11 @@ export default function DashboardHome() {
 
                   <button
                     disabled={quickActionLoading !== null}
-                    onClick={() => handleQuickAction("restart_all", "restart", "true")}
+                    onClick={() => {
+                      if (window.confirm("Restart all online controllers? Pumps and lights will pause until they reconnect.")) {
+                        handleQuickAction("restart_all", "restart", "true");
+                      }
+                    }}
                     className="w-full flex items-center justify-between p-3 rounded-xl border border-danger/10 bg-danger/5 hover:bg-danger/10 text-danger transition-all text-xs font-semibold"
                   >
                     <div className="flex items-center gap-2">
@@ -690,7 +696,7 @@ export default function DashboardHome() {
                   </div>
                 ) : (
                   <div className="space-y-3">
-                    {alerts.map((alert) => (
+                    {alerts.slice(0, 4).map((alert) => (
                       <div
                         key={alert.id}
                         className={`p-3 rounded-xl border text-xs flex flex-col gap-1.5 ${
