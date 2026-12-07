@@ -31,6 +31,13 @@ iot-backend/wwwroot/
 *.log
 *.apibuildstate
 
+# --- Unified Build & Azure Deployment artifacts ---
+iot-backend/wwwroot/
+deploy-package.zip
+*.PublishSettings
+*.pubxml.user
+*.tsbuildinfo
+
 # --- Node.js / React / Next.js ---
 node_modules/
 .next/
