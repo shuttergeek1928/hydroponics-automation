@@ -34,6 +34,8 @@ builder.Services.AddSingleton<HardwareSimulatorService>();
 builder.Services.AddSingleton<IHardwareSimulatorService>(sp => sp.GetRequiredService<HardwareSimulatorService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HardwareSimulatorService>());
 
+builder.Services.AddSingleton<IDeviceAuthenticator, DeviceAuthenticator>();
+builder.Services.AddSingleton<IDeviceChannel, DeviceChannel>();
 builder.Services.AddScoped<IDeviceService, DeviceService>();
 builder.Services.AddHostedService<DeviceWatchdogService>();
 builder.Services.AddHostedService<ScheduleAutomationService>();
@@ -81,9 +83,24 @@ app.UseStaticFiles();
 
 app.UseRouting();
 app.UseCors("FrontendCors");
+app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
 app.UseAuthorization();
 app.MapGet("/health", () => Results.Ok(new { status = "healthy", utc = DateTime.UtcNow }));
 app.MapControllers();
+app.Map("/ws/device", async (HttpContext ctx, IDeviceChannel channel, IDeviceAuthenticator auth) =>
+{
+    var deviceId = ctx.Request.Query["device_id"].ToString().Trim();
+    if (!ctx.WebSockets.IsWebSocketRequest || string.IsNullOrEmpty(deviceId))
+    {
+        return Results.BadRequest(new { message = "WebSocket upgrade with device_id is required" });
+    }
+    if (!auth.IsAuthorized(deviceId, ctx.Request.Headers[DeviceAuthenticator.HeaderName].ToString()))
+    {
+        return Results.Unauthorized();
+    }
+    await channel.HandleAsync(ctx, deviceId);
+    return Results.Empty;
+});
 app.MapHub<HydroponicsHub>("/hubs/hydroponics");
 
 var webRoot = app.Environment.WebRootPath ?? Path.Combine(app.Environment.ContentRootPath, "wwwroot");

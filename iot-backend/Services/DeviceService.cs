@@ -47,14 +47,17 @@ namespace IoTBackend.Services
         private readonly IoTDbContext _context;
         private readonly IRealtimeBroadcaster _broadcaster;
         private readonly IHardwareSimulatorService _simulator;
+        private readonly IDeviceChannel _channel;
         private readonly ILogger<DeviceService> _logger;
 
         public DeviceService(
             IoTDbContext context,
             IRealtimeBroadcaster broadcaster,
             IHardwareSimulatorService simulator,
+            IDeviceChannel channel,
             ILogger<DeviceService> logger)
         {
+            _channel = channel;
             _context = context;
             _broadcaster = broadcaster;
             _simulator = simulator;
@@ -260,7 +263,7 @@ namespace IoTBackend.Services
             }
 
             var statsStarted = Stopwatch.GetTimestamp();
-            var stats = await ComputeStatsAsync(ct);
+            var stats = await ComputeStatsCoalescedAsync(ct);
             await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
             PerformanceMetrics.TelemetryStatsDuration.Record(Stopwatch.GetElapsedTime(statsStarted).TotalMilliseconds);
             PerformanceMetrics.TelemetryDuration.Record(Stopwatch.GetElapsedTime(telemetryStarted).TotalMilliseconds);
@@ -475,9 +478,38 @@ namespace IoTBackend.Services
             {
                 await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
                 await _simulator.NotifyCommandQueuedAsync(cmd.DeviceId, ct);
+                await _channel.NotifyCommandQueuedAsync(cmd.DeviceId);
             }
 
             return created;
+        }
+
+        // Many devices report every ~2s; share one stats computation per short window instead of one per reading.
+        private static readonly TimeSpan StatsCoalesceWindow = TimeSpan.FromMilliseconds(750);
+        private static readonly SemaphoreSlim StatsLock = new(1, 1);
+        private static SystemStatsDto? _cachedStats;
+        private static long _cachedStatsAt;
+
+        private async Task<SystemStatsDto> ComputeStatsCoalescedAsync(CancellationToken ct)
+        {
+            await StatsLock.WaitAsync(ct);
+            try
+            {
+                if (_cachedStats != null && Stopwatch.GetElapsedTime(_cachedStatsAt) < StatsCoalesceWindow)
+                {
+                    PerformanceMetrics.StatsCacheHits.Add(1);
+                    return _cachedStats;
+                }
+
+                var stats = await ComputeStatsAsync(ct);
+                _cachedStats = stats;
+                _cachedStatsAt = Stopwatch.GetTimestamp();
+                return stats;
+            }
+            finally
+            {
+                StatsLock.Release();
+            }
         }
 
         public async Task<SystemStatsDto> ComputeStatsAsync(CancellationToken ct = default)

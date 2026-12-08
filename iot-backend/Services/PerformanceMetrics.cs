@@ -16,5 +16,9 @@ namespace IoTBackend.Services
             "hydroflow.command.delivery.delay", "ms", "Time from command creation to first delivery.");
         internal static readonly Histogram<double> CommandConfirmationDelay = Meter.CreateHistogram<double>(
             "hydroflow.command.confirmation.delay", "ms", "Time from command creation to confirmation.");
+        internal static readonly Counter<long> StatsCacheHits = Meter.CreateCounter<long>(
+            "hydroflow.telemetry.stats.coalesced", description: "Telemetry readings that reused a recent stats computation.");
+        internal static readonly UpDownCounter<int> DeviceSockets = Meter.CreateUpDownCounter<int>(
+            "hydroflow.device.sockets", description: "Connected device WebSocket sessions.");
     }
 }

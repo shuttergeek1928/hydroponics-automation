@@ -48,13 +48,51 @@ database round trips, but must preserve immediate threshold evaluation, command
 delivery, ordering and crash durability. Measure save latency and write load
 first; no batching or cache has been enabled.
 
-## Device transport safety
+## Device WebSocket channel
 
-The current ESP32 firmware uses HTTP polling and disables TLS certificate
-verification. Legacy telemetry, command GET and confirmation endpoints are
-not authenticated. A WebSocket or MQTT connection alone would not protect
-commands while those endpoints remain available. A production migration needs
-per-device credentials across all device endpoints, verified TLS, a rollout
-and legacy-device policy, durable acknowledgement and duplicate-execution
-handling, plus hardware tests for reconnects and pump safety. No transport
-change has been enabled without that validation.
+`/ws/device?device_id=<id>` (same App Service, WebSockets already enabled)
+keeps one persistent socket per device. Messages are JSON text:
+
+- device to server: `{"type":"telemetry", ...same fields as /api/sensor-data}`,
+  `{"type":"ack","command_id":1,"status":"Executed","response":"OK"}`, `{"type":"ping"}`
+- server to device: `{"type":"commands","commands":[...]}`, `ack_received`, `pong`
+
+Queueing a command pushes it immediately (`DeviceChannel.NotifyCommandQueuedAsync`);
+on connect, pending commands are delivered at once. The socket identity overrides
+any `device_id` in the payload. A reconnect replaces the previous session.
+
+Measured locally against SQL Server 2022 (Docker) with an authenticated
+socket: a queued command reached the device 70 ms after the queue request
+returned, versus up to about 1 s (inline telemetry response/GET stagger) or 5 s
+(long sensor intervals) when polling. This is one local run, not hardware or
+WAN latency.
+
+Safety: `DeviceAuth:Required=true` makes the socket and the HTTP device
+endpoints (`sensor-data`, `commands` GET, `command-confirmation`) require an
+`X-Device-Key` header matching `DeviceAuth:Keys:<deviceId>` or
+`DeviceAuth:SharedKey` (constant-time comparison). It defaults to `false` so
+existing firmware keeps working; enable it once all devices carry a key.
+Delivery is at-least-once: un-acked `Sent` commands are re-sent after 20 s, so
+the firmware remembers recent command ids and only re-acks duplicates. HTTP
+polling remains the fallback while the socket is down.
+
+Firmware (`USE_WEBSOCKET`) needs the `WebSockets` Arduino library and was **not
+compiled or run on hardware** here. TLS is verified only if `wsRootCA` is set;
+otherwise the peer is not verified, as before. Hardware tests for reconnects,
+pump safety, duplicate delivery and key rotation are still required.
+
+MQTT was not chosen: it needs a separate broker/TCP listener that App Service
+cannot host, whereas WebSocket reuses the existing deployment.
+
+## Caching, batching, MessagePack
+
+- Stats: telemetry now reuses one stats computation per 750 ms window across
+  devices (`hydroflow.telemetry.stats.coalesced` counts reuses). Other stats
+  callers are uncached. Bounded staleness is under 750 ms and per-instance.
+  Not benchmarked under load.
+- Database write batching: not implemented; it risks durability and ordering
+  and needs measured save latency first.
+- MessagePack: not enabled. `Microsoft.AspNetCore.SignalR.Protocols.MessagePack`
+  10.0.9 pulls `MessagePack` 2.5.301, which carries a moderate-severity
+  advisory (NU1902), and the payload gain is about 9%. Revisit when a fixed
+  version exists and the web and Flutter clients are migrated.
