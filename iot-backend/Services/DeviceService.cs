@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -141,6 +142,7 @@ namespace IoTBackend.Services
             bool isSimulated = false,
             CancellationToken ct = default)
         {
+            var telemetryStarted = Stopwatch.GetTimestamp();
             var normalizedId = dto.DeviceId.Trim();
             var now = DateTime.UtcNow;
 
@@ -226,7 +228,9 @@ namespace IoTBackend.Services
             try
             {
                 (toDeliver, updatedCommands) = await ClaimAndRetryCommandsAsync(device.DeviceId, now, ct);
+                var saveStarted = Stopwatch.GetTimestamp();
                 await _context.SaveChangesAsync(ct);
+                PerformanceMetrics.TelemetrySaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds);
             }
             finally
             {
@@ -248,11 +252,18 @@ namespace IoTBackend.Services
 
             foreach (var cmd in updatedCommands)
             {
+                if (cmd.Status == "Sent")
+                {
+                    PerformanceMetrics.CommandDeliveryDelay.Record(Math.Max(0, (now - cmd.CreatedAt).TotalMilliseconds));
+                }
                 await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
             }
 
+            var statsStarted = Stopwatch.GetTimestamp();
             var stats = await ComputeStatsAsync(ct);
             await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
+            PerformanceMetrics.TelemetryStatsDuration.Record(Stopwatch.GetElapsedTime(statsStarted).TotalMilliseconds);
+            PerformanceMetrics.TelemetryDuration.Record(Stopwatch.GetElapsedTime(telemetryStarted).TotalMilliseconds);
 
             return toDeliver;
         }
@@ -299,6 +310,7 @@ namespace IoTBackend.Services
 
             foreach (var cmd in commands)
             {
+                PerformanceMetrics.CommandDeliveryDelay.Record(Math.Max(0, (now - cmd.CreatedAt).TotalMilliseconds));
                 await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
             }
 
@@ -322,6 +334,7 @@ namespace IoTBackend.Services
             CommandDeliveryTracker.TryRemove(command.Id, out _);
 
             await _context.SaveChangesAsync(ct);
+            PerformanceMetrics.CommandConfirmationDelay.Record(Math.Max(0, (command.ExecutedAt.Value - command.CreatedAt).TotalMilliseconds));
             await _broadcaster.BroadcastCommandUpdatedAsync(command, ct);
             return true;
         }
