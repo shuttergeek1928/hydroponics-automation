@@ -259,7 +259,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
               Math.min(context.previousRetryCount, 5)
             ],
         })
-        .configureLogging(LogLevel.Warning)
+        .configureLogging(LogLevel.None)
         .build();
 
       connectionRef.current = connection;
@@ -466,7 +466,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       }, delay);
     };
     const startConnection = async () => {
-      if (cancelled || !connection) return;
+      if (
+        cancelled ||
+        !connection ||
+        connection.state !== HubConnectionState.Disconnected
+      ) {
+        return;
+      }
       try {
         await connection.start();
         if (!cancelled) {
@@ -474,9 +480,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
           setConnectionStatus("connected");
           void synchronizeAfterConnect();
         }
-      } catch (error) {
+      } catch {
         if (!cancelled) {
-          console.warn("SignalR connection failed; retrying", error);
           setConnectionStatus("disconnected");
           scheduleStart();
         }

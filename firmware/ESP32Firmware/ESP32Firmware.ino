@@ -71,11 +71,11 @@ int recentCommandNext = 0;
 #define ENABLE_PH_SENSOR false
 #define ENABLE_TDS_SENSOR true
 #define ENABLE_WATER_TEMP_SENSOR false
-#define ENABLE_WATER_LEVEL_SENSOR false
+#define ENABLE_WATER_LEVEL_SENSOR true
 #define ENABLE_DO_SENSOR false
 #define ENABLE_AMBIENT_TEMP_SENSOR false
 #define ENABLE_HUMIDITY_SENSOR false
-#define ENABLE_MOISTURE_SENSOR false
+#define ENABLE_MOISTURE_SENSOR true
 
 // ==========================================
 // GPIO PIN CONFIGURATION
@@ -98,6 +98,16 @@ const size_t SAFE_OUTPUT_GPIO_COUNT =
 // Placeholder parameters for calibration
 const float ADC_VOLTAGE_REF = 3.3;
 const int ADC_RESOLUTION = 4095;
+
+// Water Level Sensor 2-point calibration (GPIO 34, 3.3V powered)
+// Measured: 0% dry (0.00V), 100% fully dipped (~1.77V)
+const float WATER_LEVEL_DRY_VOLTAGE = 0.00f;
+const float WATER_LEVEL_FULL_VOLTAGE = 1.77f;
+
+// Soil Moisture Sensor 2-point calibration (GPIO 33, 3.3V powered, inverted output)
+// Measured: 0% dry in air (~3.10V), 100% fully dipped in water (~1.11V)
+const float MOISTURE_DRY_VOLTAGE = 3.10f;
+const float MOISTURE_WET_VOLTAGE = 1.11f;
 
 // DFRobot Gravity Analog TDS Sensor settings
 const int TDS_SAMPLE_COUNT = 30;              // Samples for median filter
@@ -948,10 +958,19 @@ float readWaterTempSensor() {
 }
 
 float readWaterLevelSensor() {
-  int rawAdc = analogRead(PIN_WATER_LEVEL);
-  float voltage =
-      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_WATER_LEVEL) / 1000.0f);
-  float levelPercent = (voltage / ADC_VOLTAGE_REF) * 100.0f;
+  const int samples = 10;
+  float totalVoltage = 0.0f;
+  for (int i = 0; i < samples; i++) {
+    int rawAdc = analogRead(PIN_WATER_LEVEL);
+    totalVoltage +=
+        (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_WATER_LEVEL) / 1000.0f);
+  }
+  float voltage = totalVoltage / samples;
+  float span = WATER_LEVEL_FULL_VOLTAGE - WATER_LEVEL_DRY_VOLTAGE;
+  if (span <= 0.001f) {
+    return 0.0f;
+  }
+  float levelPercent = ((voltage - WATER_LEVEL_DRY_VOLTAGE) / span) * 100.0f;
   if (levelPercent > 100.0f)
     levelPercent = 100.0f;
   if (levelPercent < 0.0f)
@@ -983,10 +1002,20 @@ float readHumiditySensor() {
 }
 
 float readMoistureSensor() {
-  int rawAdc = analogRead(PIN_MOISTURE);
-  float voltage =
-      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_MOISTURE) / 1000.0f);
-  float moisturePercent = (voltage / ADC_VOLTAGE_REF) * 100.0f;
+  const int samples = 10;
+  float totalVoltage = 0.0f;
+  for (int i = 0; i < samples; i++) {
+    int rawAdc = analogRead(PIN_MOISTURE);
+    totalVoltage +=
+        (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_MOISTURE) / 1000.0f);
+  }
+  float voltage = totalVoltage / samples;
+  // Inverted sensor: high voltage = dry (0%), low voltage = wet (100%)
+  float span = MOISTURE_DRY_VOLTAGE - MOISTURE_WET_VOLTAGE;
+  if (span <= 0.001f) {
+    return 0.0f;
+  }
+  float moisturePercent = ((MOISTURE_DRY_VOLTAGE - voltage) / span) * 100.0f;
   if (moisturePercent > 100.0f)
     moisturePercent = 100.0f;
   if (moisturePercent < 0.0f)

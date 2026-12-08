@@ -113,7 +113,8 @@ echo     run.bat --unified  Test the single-server Azure bundle locally
 echo ============================================================
 echo.
 
-timeout /t 4 /nobreak >nul
+echo [WAIT] Waiting for backend ^(:5119^) and frontend ^(:3000^) to be ready...
+powershell -NoProfile -Command "$deadline = (Get-Date).AddSeconds(25); while ((Get-Date) -lt $deadline) { try { $b = Invoke-WebRequest -UseBasicParsing -Uri 'http://localhost:5119/health' -TimeoutSec 2; $f = Invoke-WebRequest -UseBasicParsing -Uri 'http://localhost:3000' -TimeoutSec 2; if ($b.StatusCode -eq 200 -and $f.StatusCode -eq 200) { break } } catch {} Start-Sleep -Milliseconds 750 }" >nul 2>&1
 start "" "http://localhost:3000"
 
 endlocal

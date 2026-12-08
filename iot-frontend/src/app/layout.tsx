@@ -35,7 +35,10 @@ export default function RootLayout({
       className={`${inter.variable} ${jetbrainsMono.variable} h-full antialiased`}
       suppressHydrationWarning
     >
-      <body className="min-h-full flex flex-col font-sans bg-surface text-text antialiased">
+      <body
+        className="min-h-full flex flex-col font-sans bg-surface text-text antialiased"
+        suppressHydrationWarning
+      >
         <ToastProvider>
           <RealtimeProvider>
             <SidebarLayout>{children}</SidebarLayout>
