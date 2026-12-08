@@ -70,3 +70,26 @@ yarn-error.log*
 *.ldf
 *.db
 *.sqlite
+
+# --- Flutter / Android / iOS Mobile (iot-mobile) ---
+.dart_tool/
+.packages
+.pub-cache/
+.pub/
+.flutter-plugins
+.flutter-plugins-dependencies
+.flutter-plugins-dependencies-lock
+iot-mobile/build/
+iot-mobile/*.iml
+iot-mobile/android/.gradle/
+iot-mobile/android/local.properties
+iot-mobile/android/key.properties
+iot-mobile/android/gradlew.bat.bak
+iot-mobile/ios/Pods/
+iot-mobile/ios/.symlinks/
+iot-mobile/ios/Flutter/ephemeral/
+*.apk
+*.aab
+*.ipa
+*.jks
+*.keystore
