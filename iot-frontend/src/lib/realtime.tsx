@@ -23,6 +23,7 @@ import {
   getUseMock,
   normalizeDevice,
 } from "./api";
+import { mergeCommand } from "./command-state";
 import type {
   AlertLog,
   AutomationSchedule,
@@ -56,6 +57,11 @@ export interface RealtimeContextValue {
   loading: boolean;
   setUseMockMode: (mock: boolean) => Promise<void>;
   refreshAll: () => Promise<void>;
+  queueCommand: (
+    deviceId: string,
+    commandType: DeviceCommand["commandType"],
+    commandValue: string
+  ) => Promise<DeviceCommand>;
   pushSimulatorPins: (deviceId: string, patch: SimulatorPinPatch) => Promise<void>;
   triggerSimulatorSample: (deviceId: string) => Promise<void>;
   clearSerialLogs: (deviceId?: string) => Promise<void>;
@@ -95,6 +101,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
   const devicesRef = useRef<Device[]>(devices);
   const connectionRef = useRef<HubConnection | null>(null);
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const commandUpdatesDuringRefreshRef = useRef<Map<string, DeviceCommand> | null>(null);
 
   useEffect(() => {
     useMockRef.current = useMock;
@@ -148,6 +155,8 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     }
 
     const run = async () => {
+      const commandUpdates = new Map<string, DeviceCommand>();
+      commandUpdatesDuringRefreshRef.current = commandUpdates;
       const mockMode = getUseMock();
       const [
         devicesRes,
@@ -168,7 +177,16 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       ]);
 
       if (devicesRes.status === "fulfilled") {
-        setDevices(devicesRes.value);
+        setDevices((prev) => devicesRes.value.map((device) => {
+          const previous = prev.find((item) => item.deviceId === device.deviceId);
+          let commands = device.commands.length ? device.commands : previous?.commands || [];
+          for (const command of commandUpdates.values()) {
+            if (command.deviceId === device.deviceId || command.deviceId === "all") {
+              commands = mergeCommand(commands, command, 50, true);
+            }
+          }
+          return { ...device, commands };
+        }));
       }
       if (alertsRes.status === "fulfilled") {
         setAlerts(alertsRes.value);
@@ -180,7 +198,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         setSettings(settingsRes.value);
       }
       if (commandsRes.status === "fulfilled") {
-        setCommandsQueue(commandsRes.value);
+        setCommandsQueue(() => {
+          let commands = commandsRes.value;
+          for (const command of commandUpdates.values()) {
+            commands = mergeCommand(commands, command, 100, true);
+          }
+          return commands;
+        });
       }
       if (simNodesRes.status === "fulfilled") {
         setSimulatorNodes(simNodesRes.value);
@@ -190,6 +214,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       }
 
       setLoading(false);
+      commandUpdatesDuringRefreshRef.current = null;
     };
 
     const promise = run().finally(() => {
@@ -228,7 +253,12 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
       connection = new HubConnectionBuilder()
         .withUrl(hubUrl)
-        .withAutomaticReconnect([0, 1000, 2000, 5000])
+        .withAutomaticReconnect({
+          nextRetryDelayInMilliseconds: (context) =>
+            [0, 1000, 2000, 5000, 10000, 30000][
+              Math.min(context.previousRetryCount, 5)
+            ],
+        })
         .configureLogging(LogLevel.Warning)
         .build();
 
@@ -241,13 +271,14 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       connection.onreconnected(() => {
         if (!cancelled) {
           setConnectionStatus("connected");
-          void refreshAllRef.current();
+          void synchronizeAfterConnect();
         }
       });
 
       connection.onclose(() => {
         if (!cancelled && !useMockRef.current) {
           setConnectionStatus("disconnected");
+          scheduleStart();
         }
       });
 
@@ -325,29 +356,13 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
       connection.on("CommandUpdated", (cmd: DeviceCommand) => {
         if (cancelled || !cmd) return;
+        commandUpdatesDuringRefreshRef.current?.set(String(cmd.id), cmd);
         setLastEventAt(new Date().toISOString());
-        const cmdId = String(cmd.id);
-
-        setCommandsQueue((prev) => {
-          const idx = prev.findIndex((c) => String(c.id) === cmdId);
-          if (idx >= 0) {
-            const copy = [...prev];
-            copy[idx] = cmd;
-            return copy;
-          }
-          return [cmd, ...prev].slice(0, 100);
-        });
-
+        setCommandsQueue((prev) => mergeCommand(prev, cmd, 100, true));
         setDevices((prev) =>
           prev.map((d) => {
             if (d.deviceId !== cmd.deviceId && cmd.deviceId !== "all") return d;
-            const existing = d.commands || [];
-            const idx = existing.findIndex((c) => String(c.id) === cmdId);
-            const nextCommands =
-              idx >= 0
-                ? existing.map((c, i) => (i === idx ? cmd : c))
-                : [cmd, ...existing].slice(0, 50);
-            return { ...d, commands: nextCommands };
+            return { ...d, commands: mergeCommand(d.commands || [], cmd, 50, true) };
           })
         );
       });
@@ -432,14 +447,38 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
         });
       });
 
+      await startConnection();
+    };
+
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    let startFailures = 0;
+    const synchronizeAfterConnect = async () => {
+      if (refreshInFlightRef.current) await refreshInFlightRef.current;
+      if (!cancelled) void refreshAllRef.current();
+    };
+    const scheduleStart = () => {
+      if (cancelled || retryTimer) return;
+      const delays = [1000, 2000, 5000, 10000, 30000];
+      const delay = delays[Math.min(startFailures++, delays.length - 1)];
+      retryTimer = setTimeout(() => {
+        retryTimer = undefined;
+        void startConnection();
+      }, delay);
+    };
+    const startConnection = async () => {
+      if (cancelled || !connection) return;
       try {
         await connection.start();
         if (!cancelled) {
+          startFailures = 0;
           setConnectionStatus("connected");
+          void synchronizeAfterConnect();
         }
-      } catch {
+      } catch (error) {
         if (!cancelled) {
+          console.warn("SignalR connection failed; retrying", error);
           setConnectionStatus("disconnected");
+          scheduleStart();
         }
       }
     };
@@ -448,6 +487,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
     return () => {
       cancelled = true;
+      if (retryTimer) clearTimeout(retryTimer);
       if (connectionRef.current === connection) {
         connectionRef.current = null;
       }
@@ -504,9 +544,10 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
     };
   }, [clientReady, useMock]);
 
-  // Fallback 10s refresh ONLY when live SignalR is disconnected (zero polling storm when connected)
+  // Keep the dashboard usable while the live connection is unavailable.
   useEffect(() => {
-    if (!clientReady || useMock || connectionStatus !== "disconnected") return;
+    if (!clientReady || useMock ||
+        (connectionStatus !== "disconnected" && connectionStatus !== "reconnecting")) return;
 
     const timer = setInterval(() => {
       void refreshAllRef.current();
@@ -514,6 +555,24 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
 
     return () => clearInterval(timer);
   }, [clientReady, useMock, connectionStatus]);
+
+  const queueCommand = useCallback(async (
+    deviceId: string,
+    commandType: DeviceCommand["commandType"],
+    commandValue: string
+  ) => {
+    const cmd = await api.queueCommand(deviceId, commandType, commandValue);
+    const updates = commandUpdatesDuringRefreshRef.current;
+    if (updates && !updates.has(String(cmd.id))) updates.set(String(cmd.id), cmd);
+    // A faster SignalR update may already have advanced this command.
+    setCommandsQueue((prev) => mergeCommand(prev, cmd, 100, false));
+    setDevices((prev) => prev.map((d) =>
+      d.deviceId === cmd.deviceId || cmd.deviceId === "all"
+        ? { ...d, commands: mergeCommand(d.commands || [], cmd, 50, false) }
+        : d
+    ));
+    return cmd;
+  }, []);
 
   const setUseMockMode = useCallback(
     async (mock: boolean) => {
@@ -598,6 +657,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       loading,
       setUseMockMode,
       refreshAll,
+      queueCommand,
       pushSimulatorPins,
       triggerSimulatorSample,
       clearSerialLogs,
@@ -616,6 +676,7 @@ export function RealtimeProvider({ children }: { children: React.ReactNode }) {
       loading,
       setUseMockMode,
       refreshAll,
+      queueCommand,
       pushSimulatorPins,
       triggerSimulatorSample,
       clearSerialLogs,

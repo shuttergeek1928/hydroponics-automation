@@ -22,7 +22,7 @@ import { useToast } from "@/components/ui/Toast";
 import PageTransition from "@/components/PageTransition";
 
 export default function ControlsPage() {
-  const { devices, commandsQueue, loading, refreshAll } = useRealtime();
+  const { devices, commandsQueue, loading, refreshAll, queueCommand } = useRealtime();
   const { showToast } = useToast();
 
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
@@ -53,8 +53,7 @@ export default function ControlsPage() {
     if (!effectiveDeviceId) return;
     setIsSubmitting(actionLabel);
     try {
-      await api.queueCommand(effectiveDeviceId, type, value);
-      await refreshAll();
+      await queueCommand(effectiveDeviceId, type, value);
       showToast(`Command queued: ${type} -> ${value}`, "success");
     } catch (err) {
       console.error(err);

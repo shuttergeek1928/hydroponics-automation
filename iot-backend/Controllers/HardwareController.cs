@@ -20,12 +20,15 @@ namespace IoTBackend.Controllers
         private readonly IDeviceService _deviceService;
         private readonly IoTDbContext _context;
         private readonly IRealtimeBroadcaster _broadcaster;
+        private readonly IDeviceAuthenticator _auth;
 
         public HardwareController(
             IDeviceService deviceService,
             IoTDbContext context,
-            IRealtimeBroadcaster broadcaster)
+            IRealtimeBroadcaster broadcaster,
+            IDeviceAuthenticator auth)
         {
+            _auth = auth;
             _deviceService = deviceService;
             _context = context;
             _broadcaster = broadcaster;
@@ -49,6 +52,8 @@ namespace IoTBackend.Controllers
                 return BadRequest(new { message = "device_id is required" });
             }
 
+            if (!IsDeviceAuthorized(dto.DeviceId)) return Unauthorized();
+
             var callerIp = HttpContext.Connection.RemoteIpAddress?.ToString();
             var commands = await _deviceService.RecordSensorDataAsync(dto, callerIp, isSimulated: false, ct);
             return Ok(commands);
@@ -61,6 +66,8 @@ namespace IoTBackend.Controllers
             {
                 return BadRequest(new { message = "device_id query parameter is required" });
             }
+
+            if (!IsDeviceAuthorized(device_id)) return Unauthorized();
 
             var commands = await _deviceService.GetPendingCommandsAsync(device_id, ct);
             if (commands.Count == 0) return NoContent();
@@ -84,6 +91,8 @@ namespace IoTBackend.Controllers
             {
                 return BadRequest(new { message = "Invalid confirmation payload" });
             }
+
+            if (!IsDeviceAuthorized(dto.DeviceId)) return Unauthorized();
 
             bool updated = await _deviceService.ConfirmCommandAsync(dto, ct);
             if (!updated)
@@ -145,6 +154,9 @@ namespace IoTBackend.Controllers
 
             return Ok(new { cleared = active.Count, removedHistory = history.Count });
         }
+
+        private bool IsDeviceAuthorized(string deviceId)
+            => _auth.IsAuthorized(deviceId.Trim(), Request.Headers[DeviceAuthenticator.HeaderName].ToString());
 
         private async Task<SensorDataDto?> BindSensorDataAsync(CancellationToken ct)
         {

@@ -82,7 +82,7 @@ function mergeCommandsNewestFirst(
 function DeviceDetailContent() {
   const searchParams = useSearchParams();
   const deviceId = searchParams.get("id") || "";
-  const { devices, refreshAll } = useRealtime();
+  const { devices, refreshAll, queueCommand } = useRealtime();
   const { showToast } = useToast();
 
   const [fetchedDevice, setFetchedDevice] = useState<Device | null>(null);
@@ -164,8 +164,7 @@ function DeviceDetailContent() {
   ) => {
     setCommandLoading(label);
     try {
-      await api.queueCommand(deviceId, type, value);
-      await Promise.all([fetchDevice(), refreshAll()]);
+      await queueCommand(deviceId, type, value);
       showToast(`Command queued: ${type} = ${value}`, "success");
     } catch (err) {
       console.error(err);

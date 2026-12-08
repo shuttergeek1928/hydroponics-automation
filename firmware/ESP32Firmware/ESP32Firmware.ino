@@ -21,6 +21,7 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <WebSocketsClient.h> // Install "WebSockets" by Markus Sattler (Links2004)
 #include <ctype.h>
 #include <math.h>
 #include <stdlib.h>
@@ -38,6 +39,17 @@ const char *serverURL =
     "https://hydroflow-iot-01-c5caauatftf6hmgh.australiaeast-01.azurewebsites.net/api"; // Local LAN IP, or Azure HTTPS e.g. "https://<your-app>.azurewebsites.net/api"
 const char *deviceId = "ESP32_001";    // NFT, DWC, Drip, or Aeroponics System Node
 
+// Persistent WebSocket channel (/ws/device). Commands are pushed by the server instantly and telemetry/acks
+// use the same socket. While disconnected the firmware falls back to the HTTP polling path below.
+const bool USE_WEBSOCKET = true;
+const char *wsHost = "hydroflow-iot-01-c5caauatftf6hmgh.australiaeast-01.azurewebsites.net";
+const uint16_t wsPort = 443;          // use 80 + plain WebSocket only on a trusted LAN
+const bool wsUseTls = true;
+// Must match DeviceAuth:Keys:<deviceId> / DeviceAuth:SharedKey on the server. Keep real keys out of source control.
+const char *deviceApiKey = "";
+// Optional PEM root CA to verify the server; when null the TLS peer is NOT verified.
+const char *wsRootCA = nullptr;
+
 const uint16_t HTTP_TIMEOUT = 1500;  // Fail-fast local HTTP connect & read timeout (ms)
 const uint16_t HTTPS_TIMEOUT = 5000; // TLS handshake + read timeout for Azure App Service (ms)
 
@@ -45,6 +57,13 @@ const uint16_t HTTPS_TIMEOUT = 5000; // TLS handshake + read timeout for Azure A
 WiFiClient netClient;
 WiFiClientSecure secureNetClient;
 bool secureClientInitialized = false;
+WebSocketsClient wsClient;
+bool wsConnected = false;
+
+// Recently executed command ids: the server re-delivers un-acked commands, so repeats must not re-run actuators.
+const int RECENT_COMMAND_SLOTS = 8;
+int recentCommandIds[RECENT_COMMAND_SLOTS] = {0};
+int recentCommandNext = 0;
 
 // ==========================================
 // CONNECTED SENSOR FLAGS (set true when physically wired)
@@ -126,6 +145,12 @@ void fetchPendingCommands();
 void parseAndExecuteCommands(const String &jsonPayload);
 void executeCommand(int cmdId, const char *type, const char *value);
 void confirmCommandToServer(int cmdId, const char *status, const char *responseMsg);
+void setupWebSocket();
+void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length);
+bool sendTelemetryOverWebSocket(float moisture, float waterTemp, float ph, float tds, float waterLevel,
+                                float dissolvedOxygen, float ambientTemp, float humidity);
+bool wasRecentlyExecuted(int cmdId);
+void rememberExecuted(int cmdId);
 float readPhSensor();
 void sampleTdsSensor();
 float getMedianNum(const int bArray[], int iFilterLen);
@@ -186,6 +211,7 @@ void setup() {
 
   // Connect to Wi-Fi
   connectWiFi();
+  setupWebSocket();
 }
 
 // ==========================================
@@ -194,6 +220,8 @@ void setup() {
 void loop() {
   // Ensure network connection remains active
   checkWiFiConnection();
+  if (USE_WEBSOCKET)
+    wsClient.loop();
 
   unsigned long currentMillis = millis();
 
@@ -215,7 +243,7 @@ void loop() {
   }
 
   // 2. Non-blocking command fetch loop (avoid colliding on the same loop tick as telemetry)
-  if (!telemetryTriggered) {
+  if (!telemetryTriggered && !wsConnected) {
     if (sensorInterval <= 2500) {
       // uploadSensorData() already receives inline commands every <= 2.5s;
       // stagger GET polling mid-cycle (1000ms after upload) to avoid collisions.
@@ -323,6 +351,8 @@ bool beginHttpClient(HTTPClient &http, const char *url) {
     }
   }
   uint16_t timeoutMs = isHttps ? HTTPS_TIMEOUT : HTTP_TIMEOUT;
+  if (deviceApiKey[0] != '\0')
+    http.addHeader("X-Device-Key", deviceApiKey);
   http.setReuse(true);
   http.setConnectTimeout(timeoutMs);
   http.setTimeout(timeoutMs);
@@ -385,6 +415,11 @@ void uploadSensorData() {
                 rawHumidity, ENABLE_HUMIDITY_SENSOR ? "" : " (disabled)");
   Serial.printf(" - Root Moisture: %.1f %%%s\n", rawMoisture,
                 ENABLE_MOISTURE_SENSOR ? "" : " (disabled)");
+
+  if (wsConnected && sendTelemetryOverWebSocket(rawMoisture, rawWaterTemp, rawPh, rawTds, rawWaterLevel, rawDO,
+                                                rawAmbientTemp, rawHumidity)) {
+    return;
+  }
 
   char postUrl[192];
   snprintf(postUrl, sizeof(postUrl), "%s/sensor-data", serverURL);
@@ -494,8 +529,16 @@ void parseAndExecuteCommands(const String &jsonPayload) {
     const char *commandType = cmd["commandType"] | "";
     const char *commandValue = cmd["commandValue"] | "";
 
+    if (cmdId > 0 && wasRecentlyExecuted(cmdId)) {
+      Serial.printf("[COMMAND] Command %d already executed; re-acknowledging only.\n", cmdId);
+      confirmCommandToServer(cmdId, "Executed", "Duplicate delivery ignored");
+      continue;
+    }
+
     Serial.printf("[COMMAND] Processing Command ID %d: %s -> %s\n", cmdId,
                   commandType, commandValue);
+    if (cmdId > 0)
+      rememberExecuted(cmdId);
     executeCommand(cmdId, commandType, commandValue);
   }
 }
@@ -653,6 +696,23 @@ void executeCommand(int cmdId, const char *type, const char *value) {
 
 void confirmCommandToServer(int cmdId, const char *status,
                             const char *responseMsg) {
+  if (wsConnected) {
+    char ackJson[320];
+    char safeResp[160];
+    size_t n = 0;
+    for (const char *c = responseMsg; *c && n < sizeof(safeResp) - 1; ++c) {
+      safeResp[n++] = (*c == '"' || *c == '\\' || (unsigned char)*c < 0x20) ? ' ' : *c;
+    }
+    safeResp[n] = '\0';
+    snprintf(ackJson, sizeof(ackJson),
+             "{\"type\":\"ack\",\"command_id\":%d,\"status\":\"%s\",\"response\":\"%s\"}", cmdId,
+             status, safeResp);
+    if (wsClient.sendTXT(ackJson)) {
+      Serial.printf("[CONFIRM] Command %d resolved as %s (WebSocket).\n", cmdId, status);
+      return;
+    }
+  }
+
   if (WiFi.status() != WL_CONNECTED)
     return;
 
@@ -690,6 +750,100 @@ void confirmCommandToServer(int cmdId, const char *status,
                   http.errorToString(httpCode).c_str());
   }
   http.end();
+}
+
+// ==========================================
+// WEBSOCKET CHANNEL
+// ==========================================
+bool wasRecentlyExecuted(int cmdId) {
+  for (int i = 0; i < RECENT_COMMAND_SLOTS; i++) {
+    if (recentCommandIds[i] == cmdId)
+      return true;
+  }
+  return false;
+}
+
+void rememberExecuted(int cmdId) {
+  recentCommandIds[recentCommandNext] = cmdId;
+  recentCommandNext = (recentCommandNext + 1) % RECENT_COMMAND_SLOTS;
+}
+
+void setupWebSocket() {
+  if (!USE_WEBSOCKET)
+    return;
+
+  char path[128];
+  char encodedDeviceId[64];
+  urlEncode(deviceId, encodedDeviceId, sizeof(encodedDeviceId));
+  snprintf(path, sizeof(path), "/ws/device?device_id=%s", encodedDeviceId);
+
+  if (wsUseTls) {
+    if (wsRootCA != nullptr)
+      wsClient.beginSslWithCA(wsHost, wsPort, path, wsRootCA);
+    else
+      wsClient.beginSSL(wsHost, wsPort, path);
+  } else {
+    wsClient.begin(wsHost, wsPort, path);
+  }
+
+  if (deviceApiKey[0] != '\0') {
+    static char headers[160];
+    snprintf(headers, sizeof(headers), "X-Device-Key: %s", deviceApiKey);
+    wsClient.setExtraHeaders(headers);
+  }
+  wsClient.onEvent(onWebSocketEvent);
+  wsClient.setReconnectInterval(3000);
+  wsClient.enableHeartbeat(15000, 4000, 2); // detect half-open links and reconnect
+}
+
+void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
+  switch (type) {
+  case WStype_CONNECTED:
+    wsConnected = true;
+    Serial.println("[WS] Connected");
+    telemetryDirty = true;
+    break;
+  case WStype_DISCONNECTED:
+    if (wsConnected)
+      Serial.println("[WS] Disconnected; falling back to HTTP polling");
+    wsConnected = false;
+    break;
+  case WStype_TEXT: {
+#if ARDUINOJSON_VERSION_MAJOR >= 7
+    JsonDocument doc;
+#else
+    StaticJsonDocument<2048> doc;
+#endif
+    if (deserializeJson(doc, payload, length))
+      return;
+    const char *msgType = doc["type"] | "";
+    if (strcmp(msgType, "commands") == 0) {
+      String commands;
+      serializeJson(doc["commands"], commands);
+      parseAndExecuteCommands(commands);
+    }
+    break;
+  }
+  default:
+    break;
+  }
+}
+
+bool sendTelemetryOverWebSocket(float moisture, float waterTemp, float ph, float tds, float waterLevel,
+                                float dissolvedOxygen, float ambientTemp, float humidity) {
+  char json[512];
+  int len = snprintf(json, sizeof(json),
+                     "{\"type\":\"telemetry\",\"device_id\":\"%s\",\"sensor_value\":%.2f,"
+                     "\"temperature\":%.2f,\"ph\":%.2f,\"tds\":%.1f,\"water_level\":%.2f,"
+                     "\"dissolved_oxygen\":%.2f,\"ambient_temp\":%.2f,\"humidity\":%.2f,"
+                     "\"led_state\":\"%s\",\"pump_state\":\"%s\",\"active_sensors\":\"%s\","
+                     "\"firmware_version\":\"%s\"}",
+                     deviceId, moisture, waterTemp, ph, tds, waterLevel, dissolvedOxygen, ambientTemp, humidity,
+                     currentLedState ? "on" : "off", currentPumpState ? "on" : "off", activeSensors,
+                     FIRMWARE_VERSION);
+  if (len < 0 || len >= (int)sizeof(json))
+    return false;
+  return wsClient.sendTXT(json);
 }
 
 // ==========================================
