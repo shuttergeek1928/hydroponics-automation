@@ -29,7 +29,7 @@ class SchedulesScreen extends StatelessWidget {
                   Center(
                     child: Text(
                       'No schedules configured yet.',
-                      style: TextStyle(color: Colors.white60),
+                      style: TextStyle(color: HydroTheme.textMuted),
                     ),
                   ),
                 ],
@@ -75,7 +75,7 @@ class SchedulesScreen extends StatelessWidget {
                                     s.description,
                                     style: const TextStyle(
                                       fontSize: 12,
-                                      color: Colors.white60,
+                                      color: HydroTheme.textMuted,
                                     ),
                                   ),
                                 const SizedBox(height: 6),
@@ -91,7 +91,7 @@ class SchedulesScreen extends StatelessWidget {
                                     ),
                                     StatusPill(
                                       text: s.targetDevice,
-                                      color: Colors.white70,
+                                      color: HydroTheme.textMuted,
                                     ),
                                   ],
                                 ),

@@ -61,9 +61,8 @@ void main() {
   testWidgets('HydroFlowApp renders bottom navigation shell', (tester) async {
     await tester.pumpWidget(const HydroFlowApp(autoInitialize: false));
     expect(find.text('HydroFlow'), findsOneWidget);
-    expect(find.text('Overview'), findsOneWidget);
+    expect(find.text('Home'), findsOneWidget);
     expect(find.text('Controls'), findsOneWidget);
-    expect(find.text('Devices'), findsOneWidget);
     expect(find.text('Alerts'), findsOneWidget);
     expect(find.text('More'), findsOneWidget);
   });

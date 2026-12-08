@@ -33,7 +33,7 @@ class DevicesScreen extends StatelessWidget {
                   Center(
                     child: Text(
                       'No registered ESP32 or simulator nodes.',
-                      style: TextStyle(color: Colors.white60),
+                      style: TextStyle(color: HydroTheme.textMuted),
                     ),
                   ),
                 ],
@@ -68,7 +68,7 @@ class DevicesScreen extends StatelessWidget {
                                       : Icons.memory_rounded,
                                   color: device.isOnline
                                       ? HydroTheme.emerald
-                                      : Colors.white38,
+                                      : HydroTheme.textSubtle,
                                 ),
                                 const SizedBox(width: 10),
                                 Expanded(
@@ -87,7 +87,7 @@ class DevicesScreen extends StatelessWidget {
                                         '${device.deviceId} • ${device.system}',
                                         style: const TextStyle(
                                           fontSize: 12,
-                                          color: Colors.white60,
+                                          color: HydroTheme.textMuted,
                                         ),
                                       ),
                                     ],
@@ -136,7 +136,7 @@ class DevicesScreen extends StatelessWidget {
                               'Last seen ${formatRelativeTime(device.lastSeen)}',
                               style: const TextStyle(
                                 fontSize: 11,
-                                color: Colors.white54,
+                                color: HydroTheme.textSubtle,
                               ),
                             ),
                           ],
@@ -162,7 +162,7 @@ class _MiniStat extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        Text('$label: ', style: const TextStyle(fontSize: 12, color: Colors.white54)),
+        Text('$label: ', style: const TextStyle(fontSize: 12, color: HydroTheme.textSubtle)),
         Text(
           value,
           style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),

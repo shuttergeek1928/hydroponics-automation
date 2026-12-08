@@ -29,7 +29,7 @@ class GrowthScreen extends StatelessWidget {
                   Center(
                     child: Text(
                       'No growth observations recorded yet.',
-                      style: TextStyle(color: Colors.white60),
+                      style: TextStyle(color: HydroTheme.textMuted),
                     ),
                   ),
                 ],
@@ -82,14 +82,14 @@ class GrowthScreen extends StatelessWidget {
                                 'Date: ${obs.date}',
                                 style: const TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white60,
+                                  color: HydroTheme.textMuted,
                                 ),
                               ),
                               Text(
                                 'Stage: ${obs.stage}',
                                 style: const TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white60,
+                                  color: HydroTheme.textMuted,
                                 ),
                               ),
                               if (obs.heightCm != null)
@@ -97,7 +97,7 @@ class GrowthScreen extends StatelessWidget {
                                   'Height: ${obs.heightCm!.toStringAsFixed(1)} cm',
                                   style: const TextStyle(
                                     fontSize: 12,
-                                    color: Colors.white60,
+                                    color: HydroTheme.textMuted,
                                   ),
                                 ),
                             ],

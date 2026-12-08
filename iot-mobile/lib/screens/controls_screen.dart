@@ -104,7 +104,7 @@ class _ControlsScreenState extends State<ControlsScreen> {
                             latest?.isLedOn == true ? 'Currently ON' : 'Currently OFF',
                             style: const TextStyle(
                               fontSize: 12,
-                              color: Colors.white60,
+                              color: HydroTheme.textMuted,
                             ),
                           ),
                         ],
@@ -163,7 +163,7 @@ class _ControlsScreenState extends State<ControlsScreen> {
                                     : 'Currently IDLE',
                                 style: const TextStyle(
                                   fontSize: 12,
-                                  color: Colors.white60,
+                                  color: HydroTheme.textMuted,
                                 ),
                               ),
                             ],
@@ -266,7 +266,7 @@ class _ControlsScreenState extends State<ControlsScreen> {
                       children: [
                         const Text(
                           'Sensor Polling Interval',
-                          style: TextStyle(fontSize: 12, color: Colors.white70),
+                          style: TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                         ),
                         Text(
                           '${_sensorIntervalSec.round()}s',
@@ -345,7 +345,7 @@ class _ControlsScreenState extends State<ControlsScreen> {
                 padding: EdgeInsets.all(16),
                 child: Text(
                   'No recent commands in queue.',
-                  style: TextStyle(color: Colors.white60),
+                  style: TextStyle(color: HydroTheme.textMuted),
                 ),
               ),
             )

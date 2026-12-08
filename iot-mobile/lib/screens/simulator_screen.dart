@@ -54,7 +54,7 @@ class _SimulatorScreenState extends State<SimulatorScreen> {
                 padding: EdgeInsets.all(20),
                 child: Text(
                   'No virtual ESP32 simulator nodes reported by the backend.',
-                  style: TextStyle(color: Colors.white60),
+                  style: TextStyle(color: HydroTheme.textMuted),
                 ),
               ),
             )
@@ -88,7 +88,7 @@ class _SimulatorScreenState extends State<SimulatorScreen> {
                           'TX: ${node.txCount} • RX: ${node.rxCommandCount}',
                           style: const TextStyle(
                             fontSize: 12,
-                            color: Colors.white70,
+                            color: HydroTheme.textMuted,
                           ),
                         ),
                         StatusPill(

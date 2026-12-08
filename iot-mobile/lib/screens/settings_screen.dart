@@ -99,7 +99,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   const SizedBox(height: 8),
                   const Text(
                     'Enter your hosted Azure App Service HTTPS URL (e.g. https://hydroflow-iot-001.azurewebsites.net).',
-                    style: TextStyle(fontSize: 12, color: Colors.white60),
+                    style: TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                   ),
                   const SizedBox(height: 12),
                   TextField(

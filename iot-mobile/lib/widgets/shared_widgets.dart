@@ -100,7 +100,7 @@ class MetricCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 12,
-                      color: Colors.white70,
+                      color: HydroTheme.textMuted,
                       fontWeight: FontWeight.w500,
                     ),
                   ),
@@ -117,14 +117,14 @@ class MetricCard extends StatelessWidget {
                   style: TextStyle(
                     fontSize: 22,
                     fontWeight: FontWeight.w700,
-                    color: alert ? HydroTheme.rose : Colors.white,
+                    color: alert ? HydroTheme.rose : HydroTheme.text,
                   ),
                 ),
                 if (unit != null) ...[
                   const SizedBox(width: 4),
                   Text(
                     unit!,
-                    style: const TextStyle(fontSize: 12, color: Colors.white60),
+                    style: const TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                   ),
                 ],
               ],
@@ -137,7 +137,7 @@ class MetricCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
                   fontSize: 11,
-                  color: alert ? HydroTheme.rose : Colors.white54,
+                  color: alert ? HydroTheme.rose : HydroTheme.textSubtle,
                 ),
               ),
             ],

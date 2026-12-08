@@ -6,7 +6,6 @@ import 'models/models.dart';
 import 'screens/alerts_screen.dart';
 import 'screens/controls_screen.dart';
 import 'screens/dashboard_screen.dart';
-import 'screens/devices_screen.dart';
 import 'screens/more_screen.dart';
 import 'state/hydroflow_provider.dart';
 
@@ -33,7 +32,7 @@ class HydroFlowApp extends StatelessWidget {
       child: MaterialApp(
         title: 'HydroFlow',
         debugShowCheckedModeBanner: false,
-        theme: HydroTheme.darkTheme(),
+        theme: HydroTheme.lightTheme(),
         home: const HydroFlowShell(),
       ),
     );
@@ -54,7 +53,6 @@ class _HydroFlowShellState extends State<HydroFlowShell> {
   static const _screens = [
     DashboardScreen(),
     ControlsScreen(),
-    DevicesScreen(),
     AlertsScreen(),
     MoreScreen(),
   ];
@@ -78,7 +76,7 @@ class _HydroFlowShellState extends State<HydroFlowShell> {
             action: SnackBarAction(
               label: 'View',
               textColor: Colors.white,
-              onPressed: () => setState(() => _tabIndex = 3),
+              onPressed: () => setState(() => _tabIndex = 2),
             ),
           ),
         );
@@ -108,19 +106,14 @@ class _HydroFlowShellState extends State<HydroFlowShell> {
         onDestinationSelected: (idx) => setState(() => _tabIndex = idx),
         destinations: [
           const NavigationDestination(
-            icon: Icon(Icons.dashboard_outlined),
-            selectedIcon: Icon(Icons.dashboard_rounded),
-            label: 'Overview',
+            icon: Icon(Icons.home_outlined),
+            selectedIcon: Icon(Icons.home_rounded),
+            label: 'Home',
           ),
           const NavigationDestination(
             icon: Icon(Icons.tune_outlined),
             selectedIcon: Icon(Icons.tune_rounded),
             label: 'Controls',
-          ),
-          const NavigationDestination(
-            icon: Icon(Icons.memory_outlined),
-            selectedIcon: Icon(Icons.memory_rounded),
-            label: 'Devices',
           ),
           NavigationDestination(
             icon: Badge(

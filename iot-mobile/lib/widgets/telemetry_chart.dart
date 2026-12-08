@@ -1,5 +1,6 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import '../core/theme.dart';
 
 class TelemetryLineChart extends StatelessWidget {
   final String title;
@@ -71,7 +72,7 @@ class TelemetryLineChart extends StatelessWidget {
                   : const Center(
                       child: Text(
                         'Waiting for more telemetry samples...',
-                        style: TextStyle(fontSize: 12, color: Colors.white54),
+                        style: TextStyle(fontSize: 12, color: HydroTheme.textSubtle),
                       ),
                     ),
             ),
@@ -82,15 +83,15 @@ class TelemetryLineChart extends StatelessWidget {
                 children: [
                   Text(
                     'Min: ${minVal.toStringAsFixed(1)}',
-                    style: const TextStyle(fontSize: 11, color: Colors.white60),
+                    style: const TextStyle(fontSize: 11, color: HydroTheme.textMuted),
                   ),
                   Text(
                     'Avg: ${avgVal.toStringAsFixed(1)}',
-                    style: const TextStyle(fontSize: 11, color: Colors.white60),
+                    style: const TextStyle(fontSize: 11, color: HydroTheme.textMuted),
                   ),
                   Text(
                     'Max: ${maxVal.toStringAsFixed(1)}',
-                    style: const TextStyle(fontSize: 11, color: Colors.white60),
+                    style: const TextStyle(fontSize: 11, color: HydroTheme.textMuted),
                   ),
                 ],
               ),
@@ -135,7 +136,7 @@ class _LineChartPainter extends CustomPainter {
 
     // Subtle horizontal grid lines
     final gridPaint = Paint()
-      ..color = Colors.white.withValues(alpha: 0.08)
+      ..color = Colors.black.withValues(alpha: 0.08)
       ..strokeWidth = 1;
     for (var i = 0; i <= 3; i++) {
       final y = size.height * (i / 3);

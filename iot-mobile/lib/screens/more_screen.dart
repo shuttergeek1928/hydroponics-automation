@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../core/theme.dart';
 import '../state/hydroflow_provider.dart';
 import 'analytics_screen.dart';
+import 'devices_screen.dart';
 import 'growth_screen.dart';
 import 'recipes_screen.dart';
 import 'schedules_screen.dart';
@@ -17,75 +18,82 @@ class MoreScreen extends StatelessWidget {
     final provider = context.watch<HydroFlowProvider>();
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Automation & Tools')),
+      appBar: AppBar(title: const Text('More')),
       body: ListView(
         padding: const EdgeInsets.all(16),
         children: [
           _MenuTile(
+            icon: Icons.memory_rounded,
+            color: HydroTheme.primary,
+            title: 'My Devices',
+            subtitle: '${provider.devices.length} connected',
+            onTap: () => _open(context, const DevicesScreen()),
+          ),
+          _MenuTile(
             icon: Icons.schedule_rounded,
             color: HydroTheme.violet,
-            title: 'Automation Schedules',
+            title: 'Schedules',
             subtitle:
-                '${provider.schedules.where((s) => s.active).length} active rules',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SchedulesScreen()),
-            ),
+                '${provider.schedules.where((s) => s.active).length} active',
+            onTap: () => _open(context, const SchedulesScreen()),
           ),
           _MenuTile(
             icon: Icons.show_chart_rounded,
             color: HydroTheme.teal,
-            title: 'Telemetry Analytics',
-            subtitle: 'Historical pH, TDS, Temp & Water Level charts',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const AnalyticsScreen()),
-            ),
-          ),
-          _MenuTile(
-            icon: Icons.spa_rounded,
-            color: HydroTheme.emerald,
-            title: 'Crop Recipes & VPD Calculator',
-            subtitle: 'Phenology targets & live leaf-to-air VPD engine',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const RecipesScreen()),
-            ),
-          ),
-          _MenuTile(
-            icon: Icons.menu_book_rounded,
-            color: HydroTheme.amber,
-            title: 'Growth Observations',
-            subtitle: '${provider.growthObservations.length} logged entries',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const GrowthScreen()),
-            ),
-          ),
-          _MenuTile(
-            icon: Icons.developer_board_rounded,
-            color: HydroTheme.teal,
-            title: 'Virtual Hardware Simulator',
-            subtitle: '${provider.simulatorNodes.length} simulated ESP32 node(s)',
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SimulatorScreen()),
-            ),
+            title: 'History & Charts',
+            subtitle: 'pH, nutrients, temperature, water level',
+            onTap: () => _open(context, const AnalyticsScreen()),
           ),
           _MenuTile(
             icon: Icons.settings_rounded,
-            color: Colors.white70,
-            title: 'Azure Connection & Calibration',
+            color: HydroTheme.textMuted,
+            title: 'Settings',
             subtitle: provider.baseUrl,
-            onTap: () => Navigator.push(
-              context,
-              MaterialPageRoute(builder: (_) => const SettingsScreen()),
+            onTap: () => _open(context, const SettingsScreen()),
+          ),
+          Theme(
+            data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+            child: ExpansionTile(
+              tilePadding: const EdgeInsets.symmetric(horizontal: 4),
+              title: const Text(
+                'More tools',
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  color: HydroTheme.textMuted,
+                ),
+              ),
+              children: [
+                _MenuTile(
+                  icon: Icons.spa_rounded,
+                  color: HydroTheme.primary,
+                  title: 'Crop Guides',
+                  subtitle: 'Target values for each plant',
+                  onTap: () => _open(context, const RecipesScreen()),
+                ),
+                _MenuTile(
+                  icon: Icons.menu_book_rounded,
+                  color: HydroTheme.amber,
+                  title: 'Plant Journal',
+                  subtitle: '${provider.growthObservations.length} notes',
+                  onTap: () => _open(context, const GrowthScreen()),
+                ),
+                _MenuTile(
+                  icon: Icons.developer_board_rounded,
+                  color: HydroTheme.teal,
+                  title: 'Test Simulator',
+                  subtitle: 'Try the app without hardware',
+                  onTap: () => _open(context, const SimulatorScreen()),
+                ),
+              ],
             ),
           ),
         ],
       ),
     );
   }
+
+  void _open(BuildContext context, Widget screen) =>
+      Navigator.push(context, MaterialPageRoute(builder: (_) => screen));
 }
 
 class _MenuTile extends StatelessWidget {
@@ -121,9 +129,9 @@ class _MenuTile extends StatelessWidget {
           subtitle,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 12, color: Colors.white60),
+          style: const TextStyle(fontSize: 12, color: HydroTheme.textMuted),
         ),
-        trailing: const Icon(Icons.chevron_right_rounded, color: Colors.white54),
+        trailing: const Icon(Icons.chevron_right_rounded, color: HydroTheme.textSubtle),
         onTap: onTap,
       ),
     );

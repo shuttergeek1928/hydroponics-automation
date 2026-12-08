@@ -73,7 +73,7 @@ class _RecipesScreenState extends State<RecipesScreen> {
                   const SizedBox(height: 4),
                   Text(
                     vpd.recommendation,
-                    style: const TextStyle(fontSize: 12, color: Colors.white70),
+                    style: const TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                   ),
                   const SizedBox(height: 12),
                   Row(
@@ -135,7 +135,7 @@ class _RecipesScreenState extends State<RecipesScreen> {
           const SizedBox(height: 10),
           Text(
             crop.description,
-            style: const TextStyle(fontSize: 12, color: Colors.white70),
+            style: const TextStyle(fontSize: 12, color: HydroTheme.textMuted),
           ),
           const SizedBox(height: 12),
 
@@ -194,7 +194,7 @@ class _RecipesScreenState extends State<RecipesScreen> {
                     Text(
                       stage.fertigationStrategy,
                       style:
-                          const TextStyle(fontSize: 12, color: Colors.white70),
+                          const TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                     ),
                     const SizedBox(height: 10),
                     Align(

@@ -42,6 +42,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
           )
         : null;
 
+    final issues = <String>[];
+    if (reading != null) {
+      if (reading.ph < settings.phMin || reading.ph > settings.phMax) {
+        issues.add('pH');
+      }
+      if (reading.tds < settings.tdsMin || reading.tds > settings.tdsMax) {
+        issues.add('Nutrients');
+      }
+      if (reading.temperature < settings.tempMin ||
+          reading.temperature > settings.tempMax) {
+        issues.add('Water temp');
+      }
+      if (reading.waterLevel < settings.waterLevelMin) {
+        issues.add('Water level');
+      }
+    }
+
     return Scaffold(
       appBar: AppBar(
         title: const Row(
@@ -102,40 +119,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ),
                 ),
               ),
-            // Summary Row
-            Row(
-              children: [
-                Expanded(
-                  child: _SummaryChip(
-                    label: 'Nodes Online',
-                    value: '${provider.onlineCount}/${devices.length}',
-                    color: HydroTheme.emerald,
-                    icon: Icons.memory_rounded,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _SummaryChip(
-                    label: 'Active Alerts',
-                    value: '${provider.activeAlertCount}',
-                    color: provider.activeAlertCount > 0
-                        ? HydroTheme.rose
-                        : HydroTheme.teal,
-                    icon: Icons.notifications_active_rounded,
-                  ),
-                ),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: _SummaryChip(
-                    label: 'Schedules',
-                    value:
-                        '${provider.schedules.where((s) => s.active).length} on',
-                    color: HydroTheme.violet,
-                    icon: Icons.schedule_rounded,
-                  ),
-                ),
-              ],
-            ),
+            if (devices.isNotEmpty)
+              _StatusBanner(
+                online: activeDevice?.isOnline ?? false,
+                issues: issues,
+                alerts: provider.activeAlertCount,
+              ),
             const SizedBox(height: 16),
 
             // Device Picker
@@ -144,7 +133,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Text(
-                    'Active Node',
+                    'Device',
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
                   ),
                   if (activeDevice != null)
@@ -181,7 +170,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   child: Column(
                     children: [
                       Icon(Icons.sensors_off_rounded,
-                          size: 40, color: Colors.white38),
+                          size: 40, color: HydroTheme.textSubtle),
                       SizedBox(height: 10),
                       Text(
                         'No devices connected yet',
@@ -191,7 +180,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       Text(
                         'Verify your Azure backend URL in Settings or start a simulator node.',
                         textAlign: TextAlign.center,
-                        style: TextStyle(fontSize: 12, color: Colors.white60),
+                        style: TextStyle(fontSize: 12, color: HydroTheme.textMuted),
                       ),
                     ],
                   ),
@@ -352,7 +341,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                               formatRelativeTime(reading.timestamp),
                               style: const TextStyle(
                                 fontSize: 11,
-                                color: Colors.white54,
+                                color: HydroTheme.textSubtle,
                               ),
                             ),
                           ],
@@ -362,7 +351,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           vpd.recommendation,
                           style: const TextStyle(
                             fontSize: 12,
-                            color: Colors.white70,
+                            color: HydroTheme.textMuted,
                           ),
                         ),
                       ],
@@ -407,41 +396,76 @@ class _DashboardScreenState extends State<DashboardScreen> {
   }
 }
 
-class _SummaryChip extends StatelessWidget {
-  final String label;
-  final String value;
-  final Color color;
-  final IconData icon;
+class _StatusBanner extends StatelessWidget {
+  final bool online;
+  final List<String> issues;
+  final int alerts;
 
-  const _SummaryChip({
-    required this.label,
-    required this.value,
-    required this.color,
-    required this.icon,
+  const _StatusBanner({
+    required this.online,
+    required this.issues,
+    required this.alerts,
   });
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, size: 16, color: color),
-            const SizedBox(height: 6),
-            Text(
-              value,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+    final (color, icon, title, detail) = !online
+        ? (
+            HydroTheme.textMuted,
+            Icons.cloud_off_rounded,
+            'Device offline',
+            'Check that your sensor is powered and on Wi-Fi.',
+          )
+        : issues.isNotEmpty
+            ? (
+                HydroTheme.amber,
+                Icons.warning_amber_rounded,
+                'Needs attention',
+                'Out of range: ${issues.join(', ')}',
+              )
+            : (
+                HydroTheme.primary,
+                Icons.check_circle_rounded,
+                'Everything looks good',
+                alerts > 0
+                    ? '$alerts active alert${alerts == 1 ? '' : 's'}'
+                    : 'All readings are in the healthy range.',
+              );
+
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        children: [
+          Icon(icon, color: color, size: 32),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  detail,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    color: HydroTheme.textMuted,
+                  ),
+                ),
+              ],
             ),
-            Text(
-              label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 11, color: Colors.white60),
-            ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }
@@ -472,17 +496,17 @@ class _QuickActuatorButton extends StatelessWidget {
         decoration: BoxDecoration(
           color: isOn
               ? activeColor.withValues(alpha: 0.2)
-              : Colors.white.withValues(alpha: 0.04),
+              : Colors.black.withValues(alpha: 0.04),
           borderRadius: BorderRadius.circular(12),
           border: Border.all(
             color: isOn
                 ? activeColor.withValues(alpha: 0.6)
-                : Colors.white.withValues(alpha: 0.1),
+                : Colors.black.withValues(alpha: 0.1),
           ),
         ),
         child: Row(
           children: [
-            Icon(icon, color: isOn ? activeColor : Colors.white54, size: 22),
+            Icon(icon, color: isOn ? activeColor : HydroTheme.textSubtle, size: 22),
             const SizedBox(width: 8),
             Expanded(
               child: Column(
@@ -500,7 +524,7 @@ class _QuickActuatorButton extends StatelessWidget {
                     style: TextStyle(
                       fontSize: 11,
                       fontWeight: FontWeight.w700,
-                      color: isOn ? activeColor : Colors.white54,
+                      color: isOn ? activeColor : HydroTheme.textSubtle,
                     ),
                   ),
                 ],

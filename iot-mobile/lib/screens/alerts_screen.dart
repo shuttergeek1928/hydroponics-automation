@@ -76,7 +76,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                                 _showResolved
                                     ? 'No resolved alerts'
                                     : 'All systems nominal — no active alerts!',
-                                style: const TextStyle(color: Colors.white70),
+                                style: const TextStyle(color: HydroTheme.textMuted),
                               ),
                             ],
                           ),
@@ -120,7 +120,7 @@ class _AlertsScreenState extends State<AlertsScreen> {
                                       formatRelativeTime(alert.timestamp),
                                       style: const TextStyle(
                                         fontSize: 11,
-                                        color: Colors.white54,
+                                        color: HydroTheme.textSubtle,
                                       ),
                                     ),
                                   ],
