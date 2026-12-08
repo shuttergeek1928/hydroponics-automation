@@ -128,6 +128,7 @@ stateDiagram-v2
 
 ### Command Delivery & Simulator Fast-Path
 
+- **Browser:** The command POST response is merged into the live command state. SignalR command events update it thereafter, without a full dashboard refresh after each command. A late POST response does not overwrite an event that arrived first. When SignalR is unavailable, the dashboard refreshes periodically and retries the connection.
 - **Physical & CLI Nodes:** Receive commands either inline in the `200 OK` body of `POST /api/sensor-data` (fastest path, every `2s`) or via staggered `GET /api/commands?device_id={id}` (`1000 ms` mid-cycle offset when `sensorInterval <= 2500 ms`).
 - **Virtual Simulator Nodes:** `DeviceService.QueueCommandAsync` calls `IHardwareSimulatorService.NotifyCommandQueuedAsync(cmd.DeviceId)`. `HardwareSimulatorService` triggers `Task.Run(() => PollAndExecuteCommandsAsync(...))` immediately so operator clicks in `/controls` reflect on the virtual ESP32 pins in milliseconds without blocking the caller's HTTP POST.
 - **Broadcast `"all"` Target:** Passing `deviceId = "all"` to `POST /api/devices/all/commands` fans out individual `Pending` commands to every `Device` where `IsOnline == true`.

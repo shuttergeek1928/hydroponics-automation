@@ -19,7 +19,6 @@ import {
   Waves,
   Wind,
 } from "lucide-react";
-import { api } from "@/lib/api";
 import { useRealtime } from "@/lib/realtime";
 import { useToast } from "@/components/ui/Toast";
 import { calculateVpd, tdsToEc } from "@/lib/agronomy";
@@ -33,6 +32,7 @@ export default function DashboardHome() {
     settings,
     loading,
     refreshAll,
+    queueCommand,
     connectionStatus,
     lastEventAt,
   } = useRealtime();
@@ -72,10 +72,9 @@ export default function DashboardHome() {
       }
 
       await Promise.all(
-        online.map((d) => api.queueCommand(d.deviceId, commandType, value))
+        online.map((d) => queueCommand(d.deviceId, commandType, value))
       );
 
-      await refreshAll();
       showToast(`Broadcast queued to ${online.length} online controller(s)`, "success");
     } catch (err) {
       console.error(err);
