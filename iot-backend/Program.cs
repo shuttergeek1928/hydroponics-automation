@@ -30,6 +30,11 @@ builder.Services.AddDbContext<IoTDbContext>(options =>
         sqlOptions => sqlOptions.EnableRetryOnFailure()));
 
 builder.Services.AddSingleton<IRealtimeBroadcaster, RealtimeBroadcaster>();
+builder.Services.AddSingleton<IRuntimeStateStore, RuntimeStateStore>();
+builder.Services.AddSingleton<TelemetryRetentionService>();
+builder.Services.AddSingleton<ITelemetryRollupService>(sp => sp.GetRequiredService<TelemetryRetentionService>());
+builder.Services.AddHostedService(sp => sp.GetRequiredService<TelemetryRetentionService>());
+
 builder.Services.AddSingleton<HardwareSimulatorService>();
 builder.Services.AddSingleton<IHardwareSimulatorService>(sp => sp.GetRequiredService<HardwareSimulatorService>());
 builder.Services.AddHostedService(sp => sp.GetRequiredService<HardwareSimulatorService>());
@@ -59,6 +64,9 @@ using (var scope = app.Services.CreateScope())
         var db = scope.ServiceProvider.GetRequiredService<IoTDbContext>();
         await db.Database.MigrateAsync();
         await DbSeeder.SeedAsync(db);
+
+        var stateStore = scope.ServiceProvider.GetRequiredService<IRuntimeStateStore>();
+        await stateStore.EnsureInitializedAsync();
     }
     catch (Exception ex)
     {

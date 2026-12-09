@@ -21,6 +21,7 @@ namespace IoTBackend.Services
             string? deviceName = null,
             string? systemType = null,
             CancellationToken ct = default);
+        Task RecordHeartbeatAsync(string deviceId, string? callerIp = null, CancellationToken ct = default);
         Task SetDeviceOfflineAsync(string deviceId, CancellationToken ct = default);
         Task<List<DeviceCommand>> RecordSensorDataAsync(
             SensorDataDto dto,
@@ -40,11 +41,14 @@ namespace IoTBackend.Services
 
     public class DeviceService : IDeviceService
     {
+        private static readonly TimeSpan DeviceHeartbeatPersistInterval = TimeSpan.FromSeconds(60);
         private static readonly ConcurrentDictionary<int, (DateTime LastSentAt, int Attempts)> CommandDeliveryTracker = new();
         private static readonly SemaphoreSlim CommandClaimLock = new(1, 1);
         private static readonly HashSet<int> SafeOutputGpios = new() { 2, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27 };
 
         private readonly IoTDbContext _context;
+        private readonly IRuntimeStateStore _stateStore;
+        private readonly ITelemetryRollupService _telemetryRollup;
         private readonly IRealtimeBroadcaster _broadcaster;
         private readonly IHardwareSimulatorService _simulator;
         private readonly IDeviceChannel _channel;
@@ -52,15 +56,19 @@ namespace IoTBackend.Services
 
         public DeviceService(
             IoTDbContext context,
+            IRuntimeStateStore stateStore,
+            ITelemetryRollupService telemetryRollup,
             IRealtimeBroadcaster broadcaster,
             IHardwareSimulatorService simulator,
             IDeviceChannel channel,
             ILogger<DeviceService> logger)
         {
-            _channel = channel;
             _context = context;
+            _stateStore = stateStore;
+            _telemetryRollup = telemetryRollup;
             _broadcaster = broadcaster;
             _simulator = simulator;
+            _channel = channel;
             _logger = logger;
         }
 
@@ -72,8 +80,37 @@ namespace IoTBackend.Services
             CancellationToken ct = default)
         {
             var normalizedId = deviceId.Trim();
-            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
+            var now = DateTime.UtcNow;
 
+            var cached = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+            if (cached != null)
+            {
+                if (!markOnline)
+                {
+                    return cached;
+                }
+
+                bool wasOnline = cached.IsOnline;
+                var lastPersist = _stateStore.GetLastDevicePersistUtc(normalizedId) ?? DateTime.MinValue;
+                bool shouldPersist = !wasOnline || (now - lastPersist) >= DeviceHeartbeatPersistInterval;
+
+                cached.IsOnline = true;
+                cached.LastSeen = now;
+
+                if (shouldPersist)
+                {
+                    await _context.Devices
+                        .Where(d => d.DeviceId == normalizedId)
+                        .ExecuteUpdateAsync(s => s
+                            .SetProperty(d => d.IsOnline, true)
+                            .SetProperty(d => d.LastSeen, now), ct);
+                }
+
+                _stateStore.UpsertDevice(cached, markPersistedNow: shouldPersist);
+                return cached;
+            }
+
+            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
             if (device == null)
             {
                 var trimmedName = !string.IsNullOrWhiteSpace(deviceName)
@@ -91,9 +128,9 @@ namespace IoTBackend.Services
                     DeviceId = normalizedId,
                     Name = trimmedName,
                     System = trimmedSys,
-                    CreatedAt = DateTime.UtcNow,
+                    CreatedAt = now,
                     IsOnline = markOnline,
-                    LastSeen = DateTime.UtcNow
+                    LastSeen = now
                 };
                 _context.Devices.Add(device);
 
@@ -109,7 +146,7 @@ namespace IoTBackend.Services
                     if (markOnline)
                     {
                         device.IsOnline = true;
-                        device.LastSeen = DateTime.UtcNow;
+                        device.LastSeen = now;
                         await _context.SaveChangesAsync(ct);
                     }
                 }
@@ -117,24 +154,109 @@ namespace IoTBackend.Services
             else if (markOnline)
             {
                 device.IsOnline = true;
-                device.LastSeen = DateTime.UtcNow;
+                device.LastSeen = now;
                 await _context.SaveChangesAsync(ct);
             }
 
+            _stateStore.UpsertDevice(device, markPersistedNow: true);
             return device;
+        }
+
+        public async Task RecordHeartbeatAsync(string deviceId, string? callerIp = null, CancellationToken ct = default)
+        {
+            var normalizedId = deviceId.Trim();
+            if (string.IsNullOrEmpty(normalizedId)) return;
+
+            var now = DateTime.UtcNow;
+            var device = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+            if (device == null)
+            {
+                device = await EnsureDeviceExistsAsync(normalizedId, markOnline: true, ct: ct);
+                await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
+                if (_broadcaster.HasConnectedClients)
+                {
+                    await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
+                }
+                return;
+            }
+
+            bool wasOnline = device.IsOnline;
+            bool ipChanged = false;
+            if (!string.IsNullOrWhiteSpace(callerIp))
+            {
+                var trimmedIp = callerIp.Trim();
+                if (!string.Equals(device.IpAddress, trimmedIp, StringComparison.Ordinal))
+                {
+                    device.IpAddress = trimmedIp;
+                    ipChanged = true;
+                }
+            }
+
+            var lastPersist = _stateStore.GetLastDevicePersistUtc(normalizedId) ?? DateTime.MinValue;
+            bool shouldPersist = !wasOnline || ipChanged || (now - lastPersist) >= DeviceHeartbeatPersistInterval;
+
+            device.IsOnline = true;
+            device.LastSeen = now;
+
+            if (shouldPersist)
+            {
+                await _context.Devices
+                    .Where(d => d.DeviceId == normalizedId)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(d => d.IsOnline, true)
+                        .SetProperty(d => d.LastSeen, now)
+                        .SetProperty(d => d.IpAddress, device.IpAddress), ct);
+            }
+
+            _stateStore.UpsertDevice(device, markPersistedNow: shouldPersist);
+
+            if (!wasOnline)
+            {
+                // Auto-resolve any open connection alert when device comes back online via heartbeat ping
+                var openAlerts = await _stateStore.GetOpenAlertsForDeviceAsync(normalizedId, ct);
+                var connAlerts = openAlerts.Where(a => a.SensorType == "connection").ToList();
+                if (connAlerts.Count > 0)
+                {
+                    var ids = connAlerts.Select(a => a.Id).ToList();
+                    await _context.AlertLogs
+                        .Where(a => ids.Contains(a.Id))
+                        .ExecuteUpdateAsync(s => s
+                            .SetProperty(a => a.Resolved, true)
+                            .SetProperty(a => a.ResolvedAt, now), ct);
+
+                    foreach (var alert in connAlerts)
+                    {
+                        alert.Resolved = true;
+                        alert.ResolvedAt = now;
+                        _stateStore.MarkAlertResolved(alert.Id);
+                        await _broadcaster.BroadcastAlertUpdatedAsync(alert, ct);
+                    }
+                }
+
+                await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
+                if (_broadcaster.HasConnectedClients)
+                {
+                    await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
+                }
+            }
         }
 
         public async Task SetDeviceOfflineAsync(string deviceId, CancellationToken ct = default)
         {
-            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == deviceId.Trim(), ct);
+            var normalizedId = deviceId.Trim();
+            var device = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
             if (device == null) return;
 
             if (device.IsOnline)
             {
                 device.IsOnline = false;
-                await _context.SaveChangesAsync(ct);
+                await _context.Devices
+                    .Where(d => d.DeviceId == normalizedId)
+                    .ExecuteUpdateAsync(s => s.SetProperty(d => d.IsOnline, false), ct);
+
+                _stateStore.UpsertDevice(device, markPersistedNow: true);
                 await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
-                var stats = await ComputeStatsAsync(ct);
+                var stats = await _stateStore.ComputeStatsAsync(ct);
                 await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
             }
         }
@@ -149,10 +271,8 @@ namespace IoTBackend.Services
             var normalizedId = dto.DeviceId.Trim();
             var now = DateTime.UtcNow;
 
-            var settings = await _context.SystemSettings
-                .AsNoTracking()
-                .OrderBy(s => s.Id)
-                .FirstOrDefaultAsync(ct) ?? new SystemSettings();
+            // 1. Read calibration & threshold settings from memory (0 SQL queries)
+            var settings = await _stateStore.GetSettingsAsync(ct);
 
             var activeSensors = ResolveActiveSensors(dto);
             var activeSet = ParseActiveSensors(activeSensors);
@@ -165,41 +285,75 @@ namespace IoTBackend.Services
                 ? MathF.Round(Math.Max(0f, dto.Tds * settings.CalibrationTdsFactor), 2)
                 : dto.Tds;
 
-            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
+            // 2. Resolve device from memory (auto-registering in SQL only if brand new)
+            var device = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+            bool newlyRegistered = false;
             if (device == null)
             {
                 device = await EnsureDeviceExistsAsync(normalizedId, markOnline: true, dto.DeviceName, dto.System, ct);
+                newlyRegistered = true;
             }
-            else if (!isSimulated && !string.IsNullOrWhiteSpace(dto.System))
+
+            bool metadataChanged = newlyRegistered || !device.IsOnline || device.IsSimulated != isSimulated;
+
+            if (!isSimulated && !string.IsNullOrWhiteSpace(dto.System))
             {
                 var trimmedSys = dto.System.Trim().ToUpperInvariant();
-                device.System = trimmedSys.Length <= 64 ? trimmedSys : trimmedSys[..64];
+                if (trimmedSys.Length > 64) trimmedSys = trimmedSys[..64];
+                if (!string.Equals(device.System, trimmedSys, StringComparison.Ordinal))
+                {
+                    device.System = trimmedSys;
+                    metadataChanged = true;
+                }
+            }
+
+            if (!string.Equals(device.ActiveSensors, activeSensors, StringComparison.Ordinal))
+            {
+                device.ActiveSensors = activeSensors;
+                metadataChanged = true;
+            }
+
+            if (!string.IsNullOrWhiteSpace(dto.FirmwareVersion))
+            {
+                var fw = dto.FirmwareVersion.Trim();
+                if (!string.Equals(device.FirmwareVersion, fw, StringComparison.Ordinal))
+                {
+                    device.FirmwareVersion = fw;
+                    metadataChanged = true;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(dto.MacAddress))
+            {
+                var mac = dto.MacAddress.Trim();
+                if (!string.Equals(device.MacAddress, mac, StringComparison.Ordinal))
+                {
+                    device.MacAddress = mac;
+                    metadataChanged = true;
+                }
+            }
+
+            var resolvedIp = !string.IsNullOrWhiteSpace(dto.IpAddress)
+                ? dto.IpAddress.Trim()
+                : (!string.IsNullOrWhiteSpace(callerIp) ? callerIp.Trim() : null);
+            if (!string.IsNullOrWhiteSpace(resolvedIp) &&
+                !string.Equals(device.IpAddress, resolvedIp, StringComparison.Ordinal))
+            {
+                device.IpAddress = resolvedIp;
+                metadataChanged = true;
             }
 
             device.IsOnline = true;
             device.LastSeen = now;
             device.IsSimulated = isSimulated;
-            device.ActiveSensors = activeSensors;
 
-            if (!string.IsNullOrWhiteSpace(dto.FirmwareVersion))
-            {
-                device.FirmwareVersion = dto.FirmwareVersion.Trim();
-            }
-            if (!string.IsNullOrWhiteSpace(dto.MacAddress))
-            {
-                device.MacAddress = dto.MacAddress.Trim();
-            }
-            if (!string.IsNullOrWhiteSpace(dto.IpAddress))
-            {
-                device.IpAddress = dto.IpAddress.Trim();
-            }
-            else if (!string.IsNullOrWhiteSpace(callerIp))
-            {
-                device.IpAddress = callerIp.Trim();
-            }
+            var lastPersist = _stateStore.GetLastDevicePersistUtc(device.DeviceId) ?? DateTime.MinValue;
+            bool shouldPersistDevice = metadataChanged || (now - lastPersist) >= DeviceHeartbeatPersistInterval;
 
+            // 3. Create live reading with unique ephemeral ID for real-time SignalR streaming & 1-min SQL rollup
             var reading = new SensorData
             {
+                Id = _stateStore.NextEphemeralReadingId(),
                 DeviceId = device.DeviceId,
                 SensorValue = dto.SensorValue,
                 Temperature = dto.Temperature,
@@ -215,9 +369,12 @@ namespace IoTBackend.Services
                 Timestamp = now,
                 ReceivedAt = now
             };
-            _context.SensorData.Add(reading);
 
-            var (createdAlerts, resolvedAlerts) = await EvaluateThresholdsAndAlertsAsync(
+            _stateStore.RecordLiveReading(reading);
+            _telemetryRollup.RecordForPersistence(reading);
+
+            // 4. Evaluate thresholds & alerts against in-memory open alerts (0 SQL queries unless alert state changes)
+            var (createdAlerts, resolvedAlerts) = await EvaluateThresholdsAndAlertsInMemoryAsync(
                 device,
                 reading,
                 activeSet,
@@ -225,21 +382,84 @@ namespace IoTBackend.Services
                 now,
                 ct);
 
-            List<DeviceCommand> toDeliver;
-            List<DeviceCommand> updatedCommands;
-            await CommandClaimLock.WaitAsync(ct);
-            try
+            // 5. Claim/retry commands ONLY if this device actually has active commands in flight
+            List<DeviceCommand> toDeliver = new();
+            List<DeviceCommand> updatedCommands = new();
+            var saveStarted = Stopwatch.GetTimestamp();
+            bool performedDbSave = false;
+
+            if (_stateStore.HasActiveCommands(device.DeviceId))
             {
-                (toDeliver, updatedCommands) = await ClaimAndRetryCommandsAsync(device.DeviceId, now, ct);
-                var saveStarted = Stopwatch.GetTimestamp();
-                await _context.SaveChangesAsync(ct);
-                PerformanceMetrics.TelemetrySaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds);
+                await CommandClaimLock.WaitAsync(ct);
+                try
+                {
+                    (toDeliver, updatedCommands) = await ClaimAndRetryCommandsAsync(device.DeviceId, now, ct);
+                    if (createdAlerts.Count > 0)
+                    {
+                        _context.AlertLogs.AddRange(createdAlerts);
+                    }
+                    if (updatedCommands.Count > 0 || createdAlerts.Count > 0)
+                    {
+                        await _context.SaveChangesAsync(ct);
+                        performedDbSave = true;
+                    }
+                }
+                finally
+                {
+                    CommandClaimLock.Release();
+                }
             }
-            finally
+            else if (createdAlerts.Count > 0)
             {
-                CommandClaimLock.Release();
+                _context.AlertLogs.AddRange(createdAlerts);
+                await _context.SaveChangesAsync(ct);
+                performedDbSave = true;
             }
 
+            if (resolvedAlerts.Count > 0)
+            {
+                var resolvedIds = resolvedAlerts.Select(a => a.Id).ToList();
+                await _context.AlertLogs
+                    .Where(a => resolvedIds.Contains(a.Id))
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(a => a.Resolved, true)
+                        .SetProperty(a => a.ResolvedAt, now), ct);
+                performedDbSave = true;
+            }
+
+            if (shouldPersistDevice && !newlyRegistered)
+            {
+                await _context.Devices
+                    .Where(d => d.DeviceId == device.DeviceId)
+                    .ExecuteUpdateAsync(s => s
+                        .SetProperty(d => d.IsOnline, true)
+                        .SetProperty(d => d.LastSeen, now)
+                        .SetProperty(d => d.IsSimulated, device.IsSimulated)
+                        .SetProperty(d => d.System, device.System)
+                        .SetProperty(d => d.ActiveSensors, device.ActiveSensors)
+                        .SetProperty(d => d.FirmwareVersion, device.FirmwareVersion)
+                        .SetProperty(d => d.MacAddress, device.MacAddress)
+                        .SetProperty(d => d.IpAddress, device.IpAddress), ct);
+                performedDbSave = true;
+            }
+
+            _stateStore.UpsertDevice(device, markPersistedNow: shouldPersistDevice);
+
+            foreach (var alert in createdAlerts)
+            {
+                _stateStore.UpsertOpenAlert(alert);
+            }
+            foreach (var alert in resolvedAlerts)
+            {
+                _stateStore.MarkAlertResolved(alert.Id);
+            }
+
+            if (performedDbSave)
+            {
+                PerformanceMetrics.TelemetrySaveDuration.Record(Stopwatch.GetElapsedTime(saveStarted).TotalMilliseconds);
+            }
+
+            // 6. Broadcast real-time events (short-circuits in 0ns when no UI clients are connected)
             await _broadcaster.BroadcastTelemetryAsync(reading, ct);
             await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
 
@@ -262,12 +482,15 @@ namespace IoTBackend.Services
                 await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
             }
 
-            var statsStarted = Stopwatch.GetTimestamp();
-            var stats = await ComputeStatsCoalescedAsync(ct);
-            await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
-            PerformanceMetrics.TelemetryStatsDuration.Record(Stopwatch.GetElapsedTime(statsStarted).TotalMilliseconds);
-            PerformanceMetrics.TelemetryDuration.Record(Stopwatch.GetElapsedTime(telemetryStarted).TotalMilliseconds);
+            if (_broadcaster.HasConnectedClients)
+            {
+                var statsStarted = Stopwatch.GetTimestamp();
+                var stats = await ComputeStatsCoalescedAsync(ct);
+                await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
+                PerformanceMetrics.TelemetryStatsDuration.Record(Stopwatch.GetElapsedTime(statsStarted).TotalMilliseconds);
+            }
 
+            PerformanceMetrics.TelemetryDuration.Record(Stopwatch.GetElapsedTime(telemetryStarted).TotalMilliseconds);
             return toDeliver;
         }
 
@@ -275,6 +498,30 @@ namespace IoTBackend.Services
         {
             var normalizedId = deviceId.Trim();
             var now = DateTime.UtcNow;
+
+            // Fast path: 0 SQL queries on idle command polls when no commands are pending/in-flight
+            if (!_stateStore.HasActiveCommands(normalizedId))
+            {
+                var cached = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+                if (cached != null)
+                {
+                    var lastPersist = _stateStore.GetLastDevicePersistUtc(normalizedId) ?? DateTime.MinValue;
+                    bool shouldPersist = !cached.IsOnline || (now - lastPersist) >= DeviceHeartbeatPersistInterval;
+                    cached.IsOnline = true;
+                    cached.LastSeen = now;
+
+                    if (shouldPersist)
+                    {
+                        await _context.Devices
+                            .Where(d => d.DeviceId == normalizedId)
+                            .ExecuteUpdateAsync(s => s
+                                .SetProperty(d => d.IsOnline, true)
+                                .SetProperty(d => d.LastSeen, now), ct);
+                    }
+                    _stateStore.UpsertDevice(cached, markPersistedNow: shouldPersist);
+                }
+                return new List<DeviceCommand>();
+            }
 
             List<DeviceCommand> commands;
             await CommandClaimLock.WaitAsync(ct);
@@ -292,18 +539,32 @@ namespace IoTBackend.Services
                         cmd.Status = "Sent";
                         CommandDeliveryTracker[cmd.Id] = (now, 1);
                     }
-                }
-
-                var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
-                if (device != null)
-                {
-                    device.IsOnline = true;
-                    device.LastSeen = now;
-                }
-
-                if (commands.Count > 0 || device != null)
-                {
                     await _context.SaveChangesAsync(ct);
+                }
+                else
+                {
+                    bool anySentRemaining = await _context.DeviceCommands
+                        .AsNoTracking()
+                        .AnyAsync(c => c.DeviceId == normalizedId && (c.Status == "Pending" || c.Status == "Sent"), ct);
+                    _stateStore.SetDeviceActiveCommands(normalizedId, anySentRemaining);
+                }
+
+                var cached = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+                if (cached != null)
+                {
+                    var lastPersist = _stateStore.GetLastDevicePersistUtc(normalizedId) ?? DateTime.MinValue;
+                    bool shouldPersist = !cached.IsOnline || (now - lastPersist) >= DeviceHeartbeatPersistInterval;
+                    cached.IsOnline = true;
+                    cached.LastSeen = now;
+                    if (shouldPersist)
+                    {
+                        await _context.Devices
+                            .Where(d => d.DeviceId == normalizedId)
+                            .ExecuteUpdateAsync(s => s
+                                .SetProperty(d => d.IsOnline, true)
+                                .SetProperty(d => d.LastSeen, now), ct);
+                    }
+                    _stateStore.UpsertDevice(cached, markPersistedNow: shouldPersist);
                 }
             }
             finally
@@ -322,8 +583,9 @@ namespace IoTBackend.Services
 
         public async Task<bool> ConfirmCommandAsync(CommandConfirmationDto dto, CancellationToken ct = default)
         {
+            var normalizedId = dto.DeviceId.Trim();
             var command = await _context.DeviceCommands.FindAsync(new object[] { dto.CommandId }, ct);
-            if (command == null || !string.Equals(command.DeviceId, dto.DeviceId.Trim(), StringComparison.OrdinalIgnoreCase))
+            if (command == null || !string.Equals(command.DeviceId, normalizedId, StringComparison.OrdinalIgnoreCase))
             {
                 return false;
             }
@@ -337,29 +599,54 @@ namespace IoTBackend.Services
             CommandDeliveryTracker.TryRemove(command.Id, out _);
 
             await _context.SaveChangesAsync(ct);
+
+            bool stillHasActive = await _context.DeviceCommands
+                .AsNoTracking()
+                .AnyAsync(c => c.DeviceId == command.DeviceId && (c.Status == "Pending" || c.Status == "Sent"), ct);
+            _stateStore.SetDeviceActiveCommands(command.DeviceId, stillHasActive);
+
             PerformanceMetrics.CommandConfirmationDelay.Record(Math.Max(0, (command.ExecutedAt.Value - command.CreatedAt).TotalMilliseconds));
             await _broadcaster.BroadcastCommandUpdatedAsync(command, ct);
             return true;
         }
 
-        public async Task<List<Device>> GetAllDevicesAsync(CancellationToken ct = default)
-        {
-            return await _context.Devices
-                .AsNoTracking()
-                .Include(d => d.SensorReadings.OrderByDescending(s => s.Timestamp).Take(1))
-                .AsSplitQuery()
-                .OrderBy(d => d.DeviceId)
-                .ToListAsync(ct);
-        }
+        public Task<List<Device>> GetAllDevicesAsync(CancellationToken ct = default)
+            => _stateStore.GetAllDevicesWithLatestAsync(ct);
 
         public async Task<Device?> GetDeviceByIdAsync(string deviceId, CancellationToken ct = default)
         {
-            return await _context.Devices
+            var normalizedId = deviceId.Trim();
+            var device = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+            if (device == null) return null;
+
+            var persistedReadings = await _context.SensorData
                 .AsNoTracking()
-                .Include(d => d.SensorReadings.OrderByDescending(s => s.Timestamp).Take(50))
-                .Include(d => d.Commands.OrderByDescending(c => c.CreatedAt).Take(20))
-                .AsSplitQuery()
-                .FirstOrDefaultAsync(d => d.DeviceId == deviceId.Trim(), ct);
+                .Where(s => s.DeviceId == normalizedId)
+                .OrderByDescending(s => s.Timestamp)
+                .Take(50)
+                .ToListAsync(ct);
+
+            var liveRecent = await _stateStore.GetRecentReadingsAsync(normalizedId, 50, ct);
+            var newestPersistedTs = persistedReadings.Count > 0 ? persistedReadings[0].Timestamp : DateTime.MinValue;
+
+            // Merge newer unflushed live 2s readings ahead of persisted 1-minute historical rows
+            var mergedReadings = liveRecent
+                .Where(r => r.Timestamp > newestPersistedTs)
+                .Concat(persistedReadings)
+                .OrderByDescending(r => r.Timestamp)
+                .Take(50)
+                .ToList();
+
+            var commands = await _context.DeviceCommands
+                .AsNoTracking()
+                .Where(c => c.DeviceId == normalizedId)
+                .OrderByDescending(c => c.CreatedAt)
+                .Take(20)
+                .ToListAsync(ct);
+
+            device.SensorReadings = mergedReadings;
+            device.Commands = commands;
+            return device;
         }
 
         public async Task<List<DeviceCommand>> GetDeviceCommandsAsync(string deviceId, int limit = 50, CancellationToken ct = default)
@@ -375,7 +662,8 @@ namespace IoTBackend.Services
 
         public async Task<Device?> UpdateDeviceAsync(string deviceId, UpdateDeviceDto dto, CancellationToken ct = default)
         {
-            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == deviceId.Trim(), ct);
+            var normalizedId = deviceId.Trim();
+            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
             if (device == null) return null;
 
             if (!string.IsNullOrWhiteSpace(dto.Name))
@@ -391,31 +679,41 @@ namespace IoTBackend.Services
             }
 
             await _context.SaveChangesAsync(ct);
+
+            // Preserve live in-memory IsOnline & LastSeen when updating name/system
+            var liveSnapshot = await _stateStore.GetDeviceSnapshotAsync(normalizedId, ct);
+            if (liveSnapshot != null)
+            {
+                device.IsOnline = liveSnapshot.IsOnline;
+                device.LastSeen = liveSnapshot.LastSeen;
+            }
+
+            _stateStore.UpsertDevice(device, markPersistedNow: true);
             _simulator.SyncNodeMetadata(device.DeviceId, device.Name, device.System);
             await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
-            await _broadcaster.BroadcastStatsUpdatedAsync(await ComputeStatsAsync(ct), ct);
+            await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
             return device;
         }
 
         public async Task<bool> DeleteDeviceAsync(string deviceId, CancellationToken ct = default)
         {
-            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == deviceId.Trim(), ct);
+            var normalizedId = deviceId.Trim();
+            var device = await _context.Devices.FirstOrDefaultAsync(d => d.DeviceId == normalizedId, ct);
             if (device == null) return false;
 
             await _simulator.RemoveNodeAsync(device.DeviceId, ct);
+            _telemetryRollup.DiscardDeviceBuffer(device.DeviceId);
 
-            var layouts = await _context.CircuitLayouts
+            await _context.CircuitLayouts
                 .Where(c => c.DeviceId == device.DeviceId)
-                .ToListAsync(ct);
-            if (layouts.Count > 0)
-            {
-                _context.CircuitLayouts.RemoveRange(layouts);
-            }
+                .ExecuteDeleteAsync(ct);
 
             _context.Devices.Remove(device);
             await _context.SaveChangesAsync(ct);
+
+            _stateStore.RemoveDevice(device.DeviceId);
             await _broadcaster.BroadcastDeviceDeletedAsync(device.DeviceId, ct);
-            await _broadcaster.BroadcastStatsUpdatedAsync(await ComputeStatsAsync(ct), ct);
+            await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
             return true;
         }
 
@@ -431,11 +729,11 @@ namespace IoTBackend.Services
 
             if (string.Equals(targetId, "all", StringComparison.OrdinalIgnoreCase))
             {
-                var onlineDeviceIds = await _context.Devices
-                    .AsNoTracking()
+                var allDevices = await _stateStore.GetAllDevicesWithLatestAsync(ct);
+                var onlineDeviceIds = allDevices
                     .Where(d => d.IsOnline)
                     .Select(d => d.DeviceId)
-                    .ToListAsync(ct);
+                    .ToList();
 
                 foreach (var id in onlineDeviceIds)
                 {
@@ -476,6 +774,7 @@ namespace IoTBackend.Services
 
             foreach (var cmd in created)
             {
+                _stateStore.SetDeviceActiveCommands(cmd.DeviceId, true);
                 await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
                 await _simulator.NotifyCommandQueuedAsync(cmd.DeviceId, ct);
                 await _channel.NotifyCommandQueuedAsync(cmd.DeviceId);
@@ -484,7 +783,6 @@ namespace IoTBackend.Services
             return created;
         }
 
-        // Many devices report every ~2s; share one stats computation per short window instead of one per reading.
         private static readonly TimeSpan StatsCoalesceWindow = TimeSpan.FromMilliseconds(750);
         private static readonly SemaphoreSlim StatsLock = new(1, 1);
         private static SystemStatsDto? _cachedStats;
@@ -501,7 +799,7 @@ namespace IoTBackend.Services
                     return _cachedStats;
                 }
 
-                var stats = await ComputeStatsAsync(ct);
+                var stats = await _stateStore.ComputeStatsAsync(ct);
                 _cachedStats = stats;
                 _cachedStatsAt = Stopwatch.GetTimestamp();
                 return stats;
@@ -512,98 +810,10 @@ namespace IoTBackend.Services
             }
         }
 
-        public async Task<SystemStatsDto> ComputeStatsAsync(CancellationToken ct = default)
-        {
-            var devices = await _context.Devices.AsNoTracking().ToListAsync(ct);
-            if (devices.Count == 0)
-            {
-                return new SystemStatsDto();
-            }
+        public Task<SystemStatsDto> ComputeStatsAsync(CancellationToken ct = default)
+            => _stateStore.ComputeStatsAsync(ct);
 
-            int onlineDevices = devices.Count(d => d.IsOnline);
-            int offlineDevices = devices.Count - onlineDevices;
-
-            var latestReadings = await _context.Devices
-                .AsNoTracking()
-                .Select(d => _context.SensorData
-                    .Where(s => s.DeviceId == d.DeviceId)
-                    .OrderByDescending(s => s.Timestamp)
-                    .FirstOrDefault())
-                .Where(s => s != null)
-                .ToListAsync(ct);
-
-            var settings = await _context.SystemSettings
-                .AsNoTracking()
-                .OrderBy(s => s.Id)
-                .FirstOrDefaultAsync(ct) ?? new SystemSettings();
-
-            var openAlertDevices = await _context.AlertLogs
-                .AsNoTracking()
-                .Where(a => !a.Resolved)
-                .Select(a => a.DeviceId)
-                .Distinct()
-                .ToListAsync(ct);
-
-            var alertDeviceSet = new HashSet<string>(openAlertDevices, StringComparer.OrdinalIgnoreCase);
-
-            var phValues = new List<float>();
-            var tdsValues = new List<float>();
-            var tempValues = new List<float>();
-            var doValues = new List<float>();
-
-            foreach (var r in latestReadings)
-            {
-                if (r == null) continue;
-                var active = ParseActiveSensors(
-                    string.IsNullOrWhiteSpace(r.ActiveSensors)
-                        ? InferSensorsFromValues(r)
-                        : r.ActiveSensors);
-
-                if (active.Contains("ph"))
-                {
-                    phValues.Add(r.Ph);
-                    if (r.Ph < settings.PhMin || r.Ph > settings.PhMax) alertDeviceSet.Add(r.DeviceId);
-                }
-                if (active.Contains("tds"))
-                {
-                    tdsValues.Add(r.Tds);
-                    if (r.Tds < settings.TdsMin || r.Tds > settings.TdsMax) alertDeviceSet.Add(r.DeviceId);
-                }
-                if (active.Contains("temperature"))
-                {
-                    tempValues.Add(r.Temperature);
-                    if (r.Temperature < settings.TempMin || r.Temperature > settings.TempMax) alertDeviceSet.Add(r.DeviceId);
-                }
-                if (active.Contains("dissolvedOxygen"))
-                {
-                    doValues.Add(r.DissolvedOxygen);
-                    if (r.DissolvedOxygen < 5.0f) alertDeviceSet.Add(r.DeviceId);
-                }
-                if (active.Contains("waterLevel") && r.WaterLevel < settings.WaterLevelMin)
-                {
-                    alertDeviceSet.Add(r.DeviceId);
-                }
-                if (active.Contains("humidity") && (r.Humidity < settings.HumidityMin || r.Humidity > settings.HumidityMax))
-                {
-                    alertDeviceSet.Add(r.DeviceId);
-                }
-            }
-
-            return new SystemStatsDto
-            {
-                TotalSystems = devices.Count,
-                ActiveSystems = onlineDevices,
-                AlertSystems = alertDeviceSet.Count,
-                OnlineDevices = onlineDevices,
-                OfflineDevices = offlineDevices,
-                AveragePh = phValues.Count > 0 ? MathF.Round(phValues.Average(), 2) : 0f,
-                AverageTds = tdsValues.Count > 0 ? MathF.Round(tdsValues.Average(), 1) : 0f,
-                AverageWaterTemp = tempValues.Count > 0 ? MathF.Round(tempValues.Average(), 1) : 0f,
-                AverageDissolvedOxygen = doValues.Count > 0 ? MathF.Round(doValues.Average(), 2) : 0f
-            };
-        }
-
-        private async Task<(List<AlertLog> Created, List<AlertLog> Resolved)> EvaluateThresholdsAndAlertsAsync(
+        private async Task<(List<AlertLog> Created, List<AlertLog> Resolved)> EvaluateThresholdsAndAlertsInMemoryAsync(
             Device device,
             SensorData reading,
             HashSet<string> activeSet,
@@ -611,9 +821,7 @@ namespace IoTBackend.Services
             DateTime now,
             CancellationToken ct)
         {
-            var openAlerts = await _context.AlertLogs
-                .Where(a => a.DeviceId == device.DeviceId && !a.Resolved)
-                .ToListAsync(ct);
+            var openAlerts = await _stateStore.GetOpenAlertsForDeviceAsync(device.DeviceId, ct);
 
             var created = new List<AlertLog>();
             var resolved = new List<AlertLog>();
@@ -656,7 +864,6 @@ namespace IoTBackend.Services
                             SensorType = alertSensorType,
                             Value = value
                         };
-                        _context.AlertLogs.Add(alert);
                         created.Add(alert);
                     }
                 }
@@ -709,7 +916,7 @@ namespace IoTBackend.Services
                 reading.Humidity,
                 reading.Humidity < settings.HumidityMin || reading.Humidity > settings.HumidityMax,
                 "warning",
-                $"Greenhouse humidity out of range ({reading.Humidity:F0}%; target {settings.HumidityMin:F0}-{settings.HumidityMax:F0}%)");
+                $"Greenhouse humidity out of range ({reading.Humidity:F0}%; target {settings.HumidityMin:F0}-{settings.HumidityMax:F0})");
 
             EvaluateSensor(
                 "dissolvedOxygen",
@@ -767,6 +974,9 @@ namespace IoTBackend.Services
                 }
             }
 
+            bool stillHasActive = candidates.Any(c => c.Status == "Pending" || c.Status == "Sent");
+            _stateStore.SetDeviceActiveCommands(deviceId, stillHasActive);
+
             return (toDeliver, updated);
         }
 
@@ -786,15 +996,6 @@ namespace IoTBackend.Services
                 return "tds";
             }
 
-            return "ph,tds,temperature,waterLevel,dissolvedOxygen,ambientTemp,humidity,moisture";
-        }
-
-        private static string InferSensorsFromValues(SensorData r)
-        {
-            if (r.Ph == 0f && r.Temperature == 0f && r.WaterLevel == 0f && r.DissolvedOxygen == 0f)
-            {
-                return r.Tds > 0f ? "tds" : string.Empty;
-            }
             return "ph,tds,temperature,waterLevel,dissolvedOxygen,ambientTemp,humidity,moisture";
         }
 
@@ -840,9 +1041,13 @@ namespace IoTBackend.Services
                     return (type, durationSec.ToString());
 
                 case "sensor_interval":
+                    if (string.Equals(value, "adaptive", StringComparison.OrdinalIgnoreCase) || value == "0")
+                    {
+                        return (type, "0");
+                    }
                     if (!int.TryParse(value, out int intervalSec) || intervalSec < 1 || intervalSec > 3600)
                     {
-                        throw new ArgumentException("sensor_interval must be an integer between 1 and 3600 seconds.");
+                        throw new ArgumentException("sensor_interval must be 'adaptive' (or 0) or an integer between 1 and 3600 seconds.");
                     }
                     return (type, intervalSec.ToString());
 

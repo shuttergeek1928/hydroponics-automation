@@ -428,7 +428,7 @@ export default function Esp32PinoutBoard({
                     <Radio className="w-3 h-3" /> Wi-Fi STA
                   </div>
                   <div className="text-[10px] text-slate-400">
-                    {node.sensorIntervalMs}ms poll
+                    {node.sensorIntervalMs === 0 ? 'Adaptive 30s/2s' : `${node.sensorIntervalMs}ms poll`}
                   </div>
                 </div>
                 <div className="w-10 h-12 rounded bg-slate-950 border border-slate-800 flex items-center justify-center">

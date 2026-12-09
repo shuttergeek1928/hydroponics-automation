@@ -14,17 +14,17 @@ namespace IoTBackend.Controllers
     public class AlertsController : ControllerBase
     {
         private readonly IoTDbContext _context;
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IRealtimeBroadcaster _broadcaster;
-        private readonly IDeviceService _deviceService;
 
         public AlertsController(
             IoTDbContext context,
-            IRealtimeBroadcaster broadcaster,
-            IDeviceService deviceService)
+            IRuntimeStateStore stateStore,
+            IRealtimeBroadcaster broadcaster)
         {
             _context = context;
+            _stateStore = stateStore;
             _broadcaster = broadcaster;
-            _deviceService = deviceService;
         }
 
         [HttpGet]
@@ -33,6 +33,7 @@ namespace IoTBackend.Controllers
             var alerts = await _context.AlertLogs
                 .AsNoTracking()
                 .OrderByDescending(a => a.Timestamp)
+                .Take(500)
                 .ToListAsync(ct);
 
             return Ok(alerts);
@@ -48,24 +49,26 @@ namespace IoTBackend.Controllers
             alert.ResolvedAt = DateTime.UtcNow;
             await _context.SaveChangesAsync(ct);
 
+            _stateStore.MarkAlertResolved(alert.Id);
             await _broadcaster.BroadcastAlertUpdatedAsync(alert, ct);
-            await _broadcaster.BroadcastStatsUpdatedAsync(await _deviceService.ComputeStatsAsync(ct), ct);
+            await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
             return Ok(alert);
         }
 
         [HttpDelete("resolved")]
         public async Task<IActionResult> ClearResolved(CancellationToken ct)
         {
-            var resolved = await _context.AlertLogs.Where(a => a.Resolved).ToListAsync(ct);
-            if (resolved.Count > 0)
+            int cleared = await _context.AlertLogs
+                .Where(a => a.Resolved)
+                .ExecuteDeleteAsync(ct);
+
+            if (cleared > 0)
             {
-                _context.AlertLogs.RemoveRange(resolved);
-                await _context.SaveChangesAsync(ct);
                 await _broadcaster.BroadcastAlertsClearedAsync(ct);
-                await _broadcaster.BroadcastStatsUpdatedAsync(await _deviceService.ComputeStatsAsync(ct), ct);
+                await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
             }
 
-            return Ok(new { cleared = resolved.Count });
+            return Ok(new { cleared });
         }
     }
 }

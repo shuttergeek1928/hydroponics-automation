@@ -1,3 +1,5 @@
+using System;
+using System.Collections.Concurrent;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.SignalR;
 using IoTBackend.DTOs;
@@ -11,11 +13,26 @@ namespace IoTBackend.Hubs
     /// </summary>
     public class HydroponicsHub : Hub
     {
+        private static readonly ConcurrentDictionary<string, byte> ActiveConnections = new();
         private readonly IHardwareSimulatorService _simulator;
+
+        public static bool HasConnectedClients => !ActiveConnections.IsEmpty;
 
         public HydroponicsHub(IHardwareSimulatorService simulator)
         {
             _simulator = simulator;
+        }
+
+        public override Task OnConnectedAsync()
+        {
+            ActiveConnections.TryAdd(Context.ConnectionId, 0);
+            return base.OnConnectedAsync();
+        }
+
+        public override Task OnDisconnectedAsync(Exception? exception)
+        {
+            ActiveConnections.TryRemove(Context.ConnectionId, out _);
+            return base.OnDisconnectedAsync(exception);
         }
 
         public async Task JoinDeviceGroup(string deviceId)

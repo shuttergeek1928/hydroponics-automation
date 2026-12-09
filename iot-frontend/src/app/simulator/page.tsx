@@ -30,11 +30,12 @@ import SensorPinDeck from '@/components/simulator/SensorPinDeck';
 import SerialConsole from '@/components/simulator/SerialConsole';
 
 const INTERVAL_OPTIONS: Array<{ label: string; ms: number }> = [
-  { label: '500ms', ms: 500 },
+  { label: 'Adaptive', ms: 0 },
   { label: '1s', ms: 1000 },
   { label: '2s', ms: 2000 },
   { label: '5s', ms: 5000 },
   { label: '10s', ms: 10000 },
+  { label: '30s', ms: 30000 },
 ];
 
 const SCENARIO_PRESETS: Array<{
@@ -87,7 +88,7 @@ const DEFAULT_FALLBACK_NODE: SimulatedNodeState = {
   system: 'NFT',
   isRunning: false,
   closedLoopPhysics: true,
-  sensorIntervalMs: 2000,
+  sensorIntervalMs: 0,
   ph: 6.0,
   tds: 980,
   temperature: 20.5,

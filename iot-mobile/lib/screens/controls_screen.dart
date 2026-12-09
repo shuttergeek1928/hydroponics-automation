@@ -284,6 +284,21 @@ class _ControlsScreenState extends State<ControlsScreen> {
                     Row(
                       children: [
                         Expanded(
+                          child: FilledButton.tonalIcon(
+                            onPressed: _sending || selected == null
+                                ? null
+                                : () => _dispatch(
+                                      provider,
+                                      selected!.deviceId,
+                                      'sensor_interval',
+                                      'adaptive',
+                                    ),
+                            icon: const Icon(Icons.auto_mode_rounded, size: 18),
+                            label: const Text('Adaptive (30s/2s)'),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
                           child: OutlinedButton.icon(
                             onPressed: _sending || selected == null
                                 ? null
@@ -294,28 +309,29 @@ class _ControlsScreenState extends State<ControlsScreen> {
                                       '${_sensorIntervalSec.round()}',
                                     ),
                             icon: const Icon(Icons.timer_outlined, size: 18),
-                            label: const Text('Set Interval'),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: OutlinedButton.icon(
-                            style: OutlinedButton.styleFrom(
-                              foregroundColor: HydroTheme.rose,
-                            ),
-                            onPressed: _sending || selected == null
-                                ? null
-                                : () => _dispatch(
-                                      provider,
-                                      selected!.deviceId,
-                                      'restart',
-                                      'now',
-                                    ),
-                            icon: const Icon(Icons.restart_alt_rounded, size: 18),
-                            label: const Text('Restart ESP32'),
+                            label: Text('Fixed ${_sensorIntervalSec.round()}s'),
                           ),
                         ),
                       ],
+                    ),
+                    const SizedBox(height: 10),
+                    SizedBox(
+                      width: double.infinity,
+                      child: OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: HydroTheme.rose,
+                        ),
+                        onPressed: _sending || selected == null
+                            ? null
+                            : () => _dispatch(
+                                  provider,
+                                  selected!.deviceId,
+                                  'restart',
+                                  'now',
+                                ),
+                        icon: const Icon(Icons.restart_alt_rounded, size: 18),
+                        label: const Text('Restart ESP32'),
+                      ),
                     ),
                   ],
                 ),

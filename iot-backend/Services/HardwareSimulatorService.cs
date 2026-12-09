@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
@@ -38,6 +39,10 @@ namespace IoTBackend.Services
         private const int MaxLogsPerDevice = 300;
         private const float AdcReferenceVoltage = 3.3f;
         private const int AdcResolution = 4095;
+        private const int AdaptiveCruiseIntervalMs = 30000;
+        private const int AdaptiveFastIntervalMs = 2000;
+        private const int PumpSettlingTailSeconds = 25;
+        private const int DeltaBurstHoldSeconds = 15;
         private static readonly HashSet<int> SafeOutputGpios = new() { 2, 16, 17, 18, 19, 21, 22, 23, 25, 26, 27 };
 
         private sealed class InternalSimNode
@@ -50,7 +55,8 @@ namespace IoTBackend.Services
             public string System { get; set; } = "NFT";
             public bool IsRunning { get; set; }
             public bool ClosedLoopPhysics { get; set; } = true;
-            public int SensorIntervalMs { get; set; } = 2000;
+            // 0 = 3-Gear Adaptive Mode (30s cruise / 2s pump + 25s settling tail & delta burst)
+            public int SensorIntervalMs { get; set; } = 0;
             public float Ph { get; set; } = 6.0f;
             public float Tds { get; set; } = 950f;
             public float Temperature { get; set; } = 21.0f;
@@ -70,6 +76,18 @@ namespace IoTBackend.Services
             public string LedState { get; set; } = "off";
             public string PumpState { get; set; } = "off";
             public int PumpRemainingSeconds { get; set; }
+            public int PumpSettlingRemainingSeconds { get; set; }
+            public int DeltaBurstRemainingSeconds { get; set; }
+            public string CurrentGear { get; set; } = string.Empty;
+            public bool HasLastSent { get; set; }
+            public float LastSentPh { get; set; }
+            public float LastSentTds { get; set; }
+            public float LastSentTemperature { get; set; }
+            public float LastSentWaterLevel { get; set; }
+            public float LastSentDo { get; set; }
+            public float LastSentAmbientTemp { get; set; }
+            public float LastSentHumidity { get; set; }
+            public float LastSentMoisture { get; set; }
             public long UptimeSeconds { get; set; }
             public long TxCount { get; set; }
             public long RxCommandCount { get; set; }
@@ -89,25 +107,28 @@ namespace IoTBackend.Services
         public HardwareSimulatorService(
             IServiceScopeFactory scopeFactory,
             IRealtimeBroadcaster broadcaster,
+            IHostEnvironment environment,
+            IConfiguration configuration,
             ILogger<HardwareSimulatorService> logger)
         {
             _scopeFactory = scopeFactory;
             _broadcaster = broadcaster;
             _logger = logger;
 
-            SeedDefaultNode();
+            bool autoStart = configuration.GetValue<bool?>("Simulator:AutoStart") ?? environment.IsDevelopment();
+            SeedDefaultNode(autoStart);
         }
 
-        private void SeedDefaultNode()
+        private void SeedDefaultNode(bool autoStart)
         {
             var defaultNode = new InternalSimNode
             {
                 DeviceId = "ESP32_SIM_001",
                 Name = "ESP32 Virtual Lab Node",
                 System = "NFT",
-                IsRunning = true,
+                IsRunning = autoStart,
                 ClosedLoopPhysics = true,
-                SensorIntervalMs = 2000,
+                SensorIntervalMs = 0,
                 Ph = 6.0f,
                 Tds = 950f,
                 Temperature = 21.0f,
@@ -128,7 +149,12 @@ namespace IoTBackend.Services
             };
 
             _nodes[defaultNode.DeviceId] = defaultNode;
-            AppendLog(defaultNode.DeviceId, "INFO", "Virtual ESP32 Lab Node initialized (all 7+ sensors active, 12-bit ADC ready).");
+            AppendLog(
+                defaultNode.DeviceId,
+                "INFO",
+                autoStart
+                    ? "Virtual ESP32 Lab Node initialized and auto-started (Development mode)."
+                    : "Virtual ESP32 Lab Node initialized in STOPPED mode (Production optimization; start manually when needed).");
         }
 
         public List<SimulatedNodeStateDto> GetNodes()
@@ -163,7 +189,7 @@ namespace IoTBackend.Services
                 System = string.IsNullOrWhiteSpace(dto.System) ? "NFT" : dto.System.Trim().ToUpperInvariant(),
                 IsRunning = true,
                 ClosedLoopPhysics = true,
-                SensorIntervalMs = 2000,
+                SensorIntervalMs = 0,
                 Tds = 950f,
                 EnableTds = true,
                 EnablePh = !dto.TdsOnlyMode,
@@ -291,13 +317,24 @@ namespace IoTBackend.Services
 
                 if (!string.IsNullOrWhiteSpace(patch.PumpState))
                 {
-                    node.PumpState = NormalizeState(patch.PumpState);
+                    var nextPump = NormalizeState(patch.PumpState);
+                    if (node.PumpState == "on" && nextPump == "off")
+                    {
+                        node.PumpSettlingRemainingSeconds = PumpSettlingTailSeconds;
+                    }
+                    else if (nextPump == "on")
+                    {
+                        node.PumpSettlingRemainingSeconds = 0;
+                    }
+                    node.PumpState = nextPump;
                     if (node.PumpState == "off") node.PumpRemainingSeconds = 0;
                 }
 
                 if (patch.SensorIntervalMs.HasValue)
                 {
-                    node.SensorIntervalMs = Math.Clamp(patch.SensorIntervalMs.Value, 500, 3600000);
+                    node.SensorIntervalMs = patch.SensorIntervalMs.Value <= 0
+                        ? 0
+                        : Math.Clamp(patch.SensorIntervalMs.Value, 500, 3600000);
                 }
 
                 if (patch.ClosedLoopPhysics.HasValue)
@@ -610,6 +647,7 @@ namespace IoTBackend.Services
                     foreach (var node in _nodes.Values)
                     {
                         if (stoppingToken.IsCancellationRequested) break;
+                        if (!node.IsRunning) continue;
                         await TickNodeAsync(node, stoppingToken);
                     }
                 }
@@ -633,6 +671,7 @@ namespace IoTBackend.Services
         {
             bool shouldPushTelemetry = false;
             bool pumpCycleCompleted = false;
+            string? gearLogMessage = null;
 
             await node.Gate.WaitAsync(ct);
             try
@@ -647,8 +686,18 @@ namespace IoTBackend.Services
                     if (node.PumpRemainingSeconds == 0)
                     {
                         node.PumpState = "off";
+                        node.PumpSettlingRemainingSeconds = PumpSettlingTailSeconds;
                         pumpCycleCompleted = true;
                     }
+                }
+                else if (node.PumpState == "off" && node.PumpSettlingRemainingSeconds > 0)
+                {
+                    node.PumpSettlingRemainingSeconds -= 1;
+                }
+
+                if (node.DeltaBurstRemainingSeconds > 0)
+                {
+                    node.DeltaBurstRemainingSeconds -= 1;
                 }
 
                 if (node.ClosedLoopPhysics)
@@ -656,9 +705,21 @@ namespace IoTBackend.Services
                     ApplyClosedLoopPhysics(node);
                 }
 
+                if (node.SensorIntervalMs == 0 && node.HasLastSent && ExceedsAdaptiveDeadband(node))
+                {
+                    node.DeltaBurstRemainingSeconds = DeltaBurstHoldSeconds;
+                }
+
+                var (gearKey, gearLabel, effectiveIntervalMs) = ResolveEffectiveInterval(node);
+                if (!string.Equals(node.CurrentGear, gearKey, StringComparison.Ordinal))
+                {
+                    node.CurrentGear = gearKey;
+                    gearLogMessage = gearLabel;
+                }
+
                 var now = DateTime.UtcNow;
                 if (!node.LastTelemetryAt.HasValue ||
-                    (now - node.LastTelemetryAt.Value).TotalMilliseconds >= node.SensorIntervalMs ||
+                    (now - node.LastTelemetryAt.Value).TotalMilliseconds >= effectiveIntervalMs ||
                     pumpCycleCompleted)
                 {
                     shouldPushTelemetry = true;
@@ -671,7 +732,12 @@ namespace IoTBackend.Services
 
             if (pumpCycleCompleted)
             {
-                await EmitLogAsync(node.DeviceId, "RELAY", "[PUMP] Non-blocking duration cycle completed. Relay turned OFF.", ct);
+                await EmitLogAsync(node.DeviceId, "RELAY", "[PUMP] Non-blocking duration cycle completed. Relay turned OFF (entering 25s settling tail).", ct);
+            }
+
+            if (gearLogMessage != null)
+            {
+                await EmitLogAsync(node.DeviceId, "INFO", gearLogMessage, ct);
             }
 
             if (shouldPushTelemetry)
@@ -682,46 +748,84 @@ namespace IoTBackend.Services
             await _broadcaster.BroadcastSimulatorNodeUpdatedAsync(ToDto(node), ct);
         }
 
+        private static (string Key, string LogLine, int IntervalMs) ResolveEffectiveInterval(InternalSimNode node)
+        {
+            if (node.SensorIntervalMs > 0)
+            {
+                return ($"FIXED:{node.SensorIntervalMs}", $"[ADAPTIVE] Manual fixed telemetry interval ({node.SensorIntervalMs}ms)", node.SensorIntervalMs);
+            }
+            if (node.PumpState == "on")
+            {
+                return ("PUMP_TURBO", "[ADAPTIVE] Gear 3 -> PUMP / DOSING TURBO (2s live stream)", AdaptiveFastIntervalMs);
+            }
+            if (node.PumpSettlingRemainingSeconds > 0)
+            {
+                return ("PUMP_SETTLING", "[ADAPTIVE] Gear 3b -> POST-PUMP SETTLING TAIL (2s stream for 25s)", AdaptiveFastIntervalMs);
+            }
+            if (node.DeltaBurstRemainingSeconds > 0)
+            {
+                return ("DELTA_BURST", "[ADAPTIVE] Gear 2 -> DELTA BURST (sensor shift detected; 2s stream)", AdaptiveFastIntervalMs);
+            }
+            return ("STEADY_CRUISE", "[ADAPTIVE] Gear 1 -> STEADY CRUISE (30s telemetry + 10s WS ping)", AdaptiveCruiseIntervalMs);
+        }
+
+        private static bool ExceedsAdaptiveDeadband(InternalSimNode node)
+        {
+            if (node.EnablePh && MathF.Abs(node.Ph - node.LastSentPh) >= 0.03f) return true;
+            if (node.EnableTds && MathF.Abs(node.Tds - node.LastSentTds) >= 10.0f) return true;
+            if (node.EnableWaterTemp && MathF.Abs(node.Temperature - node.LastSentTemperature) >= 0.20f) return true;
+            if (node.EnableWaterLevel && MathF.Abs(node.WaterLevel - node.LastSentWaterLevel) >= 1.0f) return true;
+            if (node.EnableMoisture && MathF.Abs(node.Moisture - node.LastSentMoisture) >= 1.5f) return true;
+            if (node.EnableDo && MathF.Abs(node.DissolvedOxygen - node.LastSentDo) >= 0.15f) return true;
+            if (node.EnableAmbientTemp && MathF.Abs(node.AmbientTemp - node.LastSentAmbientTemp) >= 0.30f) return true;
+            if (node.EnableHumidity && MathF.Abs(node.Humidity - node.LastSentHumidity) >= 1.5f) return true;
+            return false;
+        }
+
         private static void ApplyClosedLoopPhysics(InternalSimNode node)
         {
             var rng = Random.Shared;
+            bool mixingActive = node.PumpState == "on" || node.PumpSettlingRemainingSeconds > 0;
 
             if (node.EnablePh)
             {
-                node.Ph = MathF.Round(Math.Clamp(node.Ph + (float)((rng.NextDouble() - 0.5) * 0.02), 0f, 14f), 2);
+                float phSpan = mixingActive ? 0.02f : 0.003f;
+                node.Ph = MathF.Round(Math.Clamp(node.Ph + (float)((rng.NextDouble() - 0.5) * phSpan), 0f, 14f), 2);
             }
             if (node.EnableTds)
             {
-                node.Tds = MathF.Round(Math.Clamp(node.Tds + (float)((rng.NextDouble() - 0.5) * 4.0), 0f, 3000f), 1);
+                float tdsSpan = mixingActive ? 4.0f : 0.6f;
+                node.Tds = MathF.Round(Math.Clamp(node.Tds + (float)((rng.NextDouble() - 0.5) * tdsSpan), 0f, 3000f), 1);
             }
             if (node.EnableWaterTemp)
             {
-                node.Temperature = MathF.Round(Math.Clamp(node.Temperature + (float)((rng.NextDouble() - 0.5) * 0.06), 0f, 50f), 2);
+                float tempSpan = mixingActive ? 0.05f : 0.01f;
+                node.Temperature = MathF.Round(Math.Clamp(node.Temperature + (float)((rng.NextDouble() - 0.5) * tempSpan), 0f, 50f), 2);
             }
             if (node.EnableAmbientTemp)
             {
-                float targetDrift = node.LedState == "on" ? 0.01f : -0.005f;
-                node.AmbientTemp = MathF.Round(Math.Clamp(node.AmbientTemp + targetDrift + (float)((rng.NextDouble() - 0.5) * 0.05), -10f, 60f), 2);
+                float targetDrift = node.LedState == "on" ? 0.004f : -0.002f;
+                node.AmbientTemp = MathF.Round(Math.Clamp(node.AmbientTemp + targetDrift + (float)((rng.NextDouble() - 0.5) * 0.02), -10f, 60f), 2);
             }
             if (node.EnableHumidity)
             {
-                float humDrift = node.LedState == "on" ? -0.02f : 0.01f;
-                node.Humidity = MathF.Round(Math.Clamp(node.Humidity + humDrift + (float)((rng.NextDouble() - 0.5) * 0.12), 0f, 100f), 1);
+                float humDrift = node.LedState == "on" ? -0.01f : 0.005f;
+                node.Humidity = MathF.Round(Math.Clamp(node.Humidity + humDrift + (float)((rng.NextDouble() - 0.5) * 0.05), 0f, 100f), 1);
             }
             if (node.EnableDo)
             {
-                float doDrift = node.PumpState == "on" ? 0.03f : -0.004f;
-                node.DissolvedOxygen = MathF.Round(Math.Clamp(node.DissolvedOxygen + doDrift + (float)((rng.NextDouble() - 0.5) * 0.02), 0f, 16f), 2);
+                float doDrift = node.PumpState == "on" ? 0.03f : -0.002f;
+                node.DissolvedOxygen = MathF.Round(Math.Clamp(node.DissolvedOxygen + doDrift + (float)((rng.NextDouble() - 0.5) * 0.01), 0f, 16f), 2);
             }
             if (node.EnableMoisture)
             {
-                float moistDrift = node.PumpState == "on" ? 0.35f : -0.04f;
-                node.Moisture = MathF.Round(Math.Clamp(node.Moisture + moistDrift + (float)((rng.NextDouble() - 0.5) * 0.1), 0f, 100f), 1);
+                float moistDrift = node.PumpState == "on" ? 0.35f : (node.PumpSettlingRemainingSeconds > 0 ? 0.08f : -0.02f);
+                node.Moisture = MathF.Round(Math.Clamp(node.Moisture + moistDrift + (float)((rng.NextDouble() - 0.5) * 0.04), 0f, 100f), 1);
             }
             if (node.EnableWaterLevel)
             {
-                float lvlDrift = node.PumpState == "on" ? -0.02f : 0f;
-                node.WaterLevel = MathF.Round(Math.Clamp(node.WaterLevel + lvlDrift + (float)((rng.NextDouble() - 0.5) * 0.04), 0f, 100f), 1);
+                float lvlDrift = node.PumpState == "on" ? -0.03f : 0f;
+                node.WaterLevel = MathF.Round(Math.Clamp(node.WaterLevel + lvlDrift + (float)((rng.NextDouble() - 0.5) * 0.02), 0f, 100f), 1);
             }
         }
 
@@ -757,10 +861,20 @@ namespace IoTBackend.Services
                     PumpState = node.PumpState,
                     ActiveSensors = string.Join(",", active),
                     System = node.System,
-                    FirmwareVersion = "2.1.0-sim",
+                    FirmwareVersion = "2.2.0-sim",
                     MacAddress = node.MacAddress,
                     IpAddress = "127.0.0.1"
                 };
+
+                node.HasLastSent = true;
+                node.LastSentPh = node.Ph;
+                node.LastSentTds = node.Tds;
+                node.LastSentTemperature = node.Temperature;
+                node.LastSentWaterLevel = node.WaterLevel;
+                node.LastSentDo = node.DissolvedOxygen;
+                node.LastSentAmbientTemp = node.AmbientTemp;
+                node.LastSentHumidity = node.Humidity;
+                node.LastSentMoisture = node.Moisture;
 
                 node.TxCount += 1;
                 node.LastTelemetryAt = DateTime.UtcNow;
@@ -859,6 +973,14 @@ namespace IoTBackend.Services
                         if (TryParseOnOff(val, out var pumpState))
                         {
                             node.PumpRemainingSeconds = 0;
+                            if (node.PumpState == "on" && pumpState == "off")
+                            {
+                                node.PumpSettlingRemainingSeconds = PumpSettlingTailSeconds;
+                            }
+                            else if (pumpState == "on")
+                            {
+                                node.PumpSettlingRemainingSeconds = 0;
+                            }
                             node.PumpState = pumpState;
                             response = $"Pump set to {node.PumpState}";
                         }
@@ -874,6 +996,7 @@ namespace IoTBackend.Services
                         {
                             node.PumpState = "on";
                             node.PumpRemainingSeconds = seconds;
+                            node.PumpSettlingRemainingSeconds = 0;
                             response = $"Watering started for {seconds}s";
                         }
                         else
@@ -884,15 +1007,21 @@ namespace IoTBackend.Services
                         break;
 
                     case "sensor_interval":
-                        if (int.TryParse(val, out int intervalSec) && intervalSec >= 1 && intervalSec <= 3600)
+                        if (string.Equals(val, "adaptive", StringComparison.OrdinalIgnoreCase) ||
+                            (int.TryParse(val, out int parsedInterval) && parsedInterval == 0))
+                        {
+                            node.SensorIntervalMs = 0;
+                            response = "3-gear adaptive telemetry enabled (30s cruise / 2s active)";
+                        }
+                        else if (int.TryParse(val, out int intervalSec) && intervalSec >= 1 && intervalSec <= 3600)
                         {
                             node.SensorIntervalMs = intervalSec * 1000;
-                            response = $"Telemetry interval updated to {intervalSec}s";
+                            response = $"Fixed telemetry interval updated to {intervalSec}s";
                         }
                         else
                         {
                             status = "Failed";
-                            response = "Interval out of bounds (1-3600s)";
+                            response = "Interval must be adaptive/0 or 1-3600s";
                         }
                         break;
 
@@ -919,6 +1048,14 @@ namespace IoTBackend.Services
                             else if (pin == 26)
                             {
                                 node.PumpRemainingSeconds = 0;
+                                if (node.PumpState == "on" && state == "off")
+                                {
+                                    node.PumpSettlingRemainingSeconds = PumpSettlingTailSeconds;
+                                }
+                                else if (state == "on")
+                                {
+                                    node.PumpSettlingRemainingSeconds = 0;
+                                }
                                 node.PumpState = state;
                             }
                             response = $"GPIO {pin} written {state}";

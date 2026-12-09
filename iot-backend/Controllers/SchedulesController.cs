@@ -1,9 +1,7 @@
 using System;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using IoTBackend.Data;
 using IoTBackend.Models;
 using IoTBackend.Services;
@@ -15,22 +13,23 @@ namespace IoTBackend.Controllers
     public class SchedulesController : ControllerBase
     {
         private readonly IoTDbContext _context;
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IRealtimeBroadcaster _broadcaster;
 
-        public SchedulesController(IoTDbContext context, IRealtimeBroadcaster broadcaster)
+        public SchedulesController(
+            IoTDbContext context,
+            IRuntimeStateStore stateStore,
+            IRealtimeBroadcaster broadcaster)
         {
             _context = context;
+            _stateStore = stateStore;
             _broadcaster = broadcaster;
         }
 
         [HttpGet]
         public async Task<IActionResult> GetSchedules(CancellationToken ct)
         {
-            var schedules = await _context.AutomationSchedules
-                .AsNoTracking()
-                .OrderBy(s => s.TimeStart)
-                .ToListAsync(ct);
-
+            var schedules = await _stateStore.GetSchedulesAsync(ct);
             return Ok(schedules);
         }
 
@@ -49,7 +48,7 @@ namespace IoTBackend.Controllers
 
             _context.AutomationSchedules.Add(schedule);
             await _context.SaveChangesAsync(ct);
-            await BroadcastAllSchedulesAsync(ct);
+            await ReloadAndBroadcastSchedulesAsync(ct);
             return Ok(schedule);
         }
 
@@ -74,7 +73,7 @@ namespace IoTBackend.Controllers
             existing.TargetDevice = schedule.TargetDevice;
 
             await _context.SaveChangesAsync(ct);
-            await BroadcastAllSchedulesAsync(ct);
+            await ReloadAndBroadcastSchedulesAsync(ct);
             return Ok(existing);
         }
 
@@ -86,17 +85,13 @@ namespace IoTBackend.Controllers
 
             _context.AutomationSchedules.Remove(existing);
             await _context.SaveChangesAsync(ct);
-            await BroadcastAllSchedulesAsync(ct);
+            await ReloadAndBroadcastSchedulesAsync(ct);
             return NoContent();
         }
 
-        private async Task BroadcastAllSchedulesAsync(CancellationToken ct)
+        private async Task ReloadAndBroadcastSchedulesAsync(CancellationToken ct)
         {
-            var all = await _context.AutomationSchedules
-                .AsNoTracking()
-                .OrderBy(s => s.TimeStart)
-                .ToListAsync(ct);
-
+            var all = await _stateStore.ReloadSchedulesAsync(ct);
             await _broadcaster.BroadcastSchedulesUpdatedAsync(all, ct);
         }
     }

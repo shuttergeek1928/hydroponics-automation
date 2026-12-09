@@ -1,31 +1,31 @@
 using System;
 using System.Collections.Concurrent;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
-using IoTBackend.Data;
 using IoTBackend.DTOs;
 
 namespace IoTBackend.Services
 {
     /// <summary>
-    /// Evaluates active AutomationSchedules every 15 seconds and dispatches watering,
-    /// nutrient dosing, and lighting commands to target devices once per minute window.
+    /// Evaluates active AutomationSchedules purely in memory every 15 seconds (reloaded only
+    /// when a schedule is edited) and only opens a database scope at the exact minute a schedule fires.
     /// </summary>
     public sealed class ScheduleAutomationService : BackgroundService
     {
         private readonly ConcurrentDictionary<string, string> _lastTriggeredMinute = new();
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IServiceScopeFactory _scopeFactory;
         private readonly ILogger<ScheduleAutomationService> _logger;
 
         public ScheduleAutomationService(
+            IRuntimeStateStore stateStore,
             IServiceScopeFactory scopeFactory,
             ILogger<ScheduleAutomationService> logger)
         {
+            _stateStore = stateStore;
             _scopeFactory = scopeFactory;
             _logger = logger;
         }
@@ -58,58 +58,73 @@ namespace IoTBackend.Services
 
         private async Task EvaluateSchedulesAsync(CancellationToken ct)
         {
+            // Pure in-memory read (0 SQL queries)
+            var schedules = await _stateStore.GetActiveSchedulesAsync(ct);
+            if (schedules.Count == 0) return;
+
             var localNow = DateTime.Now;
             var currentHHmm = localNow.ToString("HH:mm");
             var minuteKey = localNow.ToString("yyyy-MM-dd HH:mm");
 
-            using var scope = _scopeFactory.CreateScope();
-            var db = scope.ServiceProvider.GetRequiredService<IoTDbContext>();
-            var deviceService = scope.ServiceProvider.GetRequiredService<IDeviceService>();
+            IServiceScope? lazyScope = null;
+            IDeviceService? lazyDeviceService = null;
 
-            var schedules = await db.AutomationSchedules
-                .AsNoTracking()
-                .Where(s => s.Active)
-                .ToListAsync(ct);
-
-            foreach (var schedule in schedules)
+            IDeviceService GetDeviceService()
             {
-                if (string.IsNullOrWhiteSpace(schedule.TargetDevice)) continue;
-
-                var target = schedule.TargetDevice.Trim();
-                bool targetExists = string.Equals(target, "all", StringComparison.OrdinalIgnoreCase)
-                    || await db.Devices.AsNoTracking().AnyAsync(d => d.DeviceId == target, ct);
-                if (!targetExists) continue;
-
-                // Trigger start window once per minute.
-                if (string.Equals(schedule.TimeStart?.Trim(), currentHHmm, StringComparison.Ordinal))
+                if (lazyDeviceService == null)
                 {
-                    var triggerKey = $"{schedule.Id}:start";
-                    if (_lastTriggeredMinute.TryGetValue(triggerKey, out var prev) && prev == minuteKey)
-                    {
-                        continue;
-                    }
-                    _lastTriggeredMinute[triggerKey] = minuteKey;
-
-                    await ExecuteScheduleStartAsync(target, schedule.Type, schedule.Duration, deviceService, ct);
+                    lazyScope = _scopeFactory.CreateScope();
+                    lazyDeviceService = lazyScope.ServiceProvider.GetRequiredService<IDeviceService>();
                 }
+                return lazyDeviceService;
+            }
 
-                // Trigger end window once per minute when configured.
-                if (!string.IsNullOrWhiteSpace(schedule.TimeEnd) &&
-                    string.Equals(schedule.TimeEnd.Trim(), currentHHmm, StringComparison.Ordinal))
+            try
+            {
+                foreach (var schedule in schedules)
                 {
-                    var triggerKey = $"{schedule.Id}:end";
-                    if (_lastTriggeredMinute.TryGetValue(triggerKey, out var prev) && prev == minuteKey)
+                    if (string.IsNullOrWhiteSpace(schedule.TargetDevice)) continue;
+
+                    bool matchStart = string.Equals(schedule.TimeStart?.Trim(), currentHHmm, StringComparison.Ordinal);
+                    bool matchEnd = !string.IsNullOrWhiteSpace(schedule.TimeEnd) &&
+                                    string.Equals(schedule.TimeEnd.Trim(), currentHHmm, StringComparison.Ordinal);
+
+                    // Fast path: skip immediately in memory when neither start nor end time matches current minute.
+                    if (!matchStart && !matchEnd) continue;
+
+                    var target = schedule.TargetDevice.Trim();
+                    bool targetExists = string.Equals(target, "all", StringComparison.OrdinalIgnoreCase)
+                        || await _stateStore.DeviceExistsAsync(target, ct);
+                    if (!targetExists) continue;
+
+                    if (matchStart)
                     {
-                        continue;
+                        var triggerKey = $"{schedule.Id}:start";
+                        if (!_lastTriggeredMinute.TryGetValue(triggerKey, out var prev) || prev != minuteKey)
+                        {
+                            _lastTriggeredMinute[triggerKey] = minuteKey;
+                            await ExecuteScheduleStartAsync(target, schedule.Type, schedule.Duration, GetDeviceService(), ct);
+                        }
                     }
-                    _lastTriggeredMinute[triggerKey] = minuteKey;
 
-                    var offType = string.Equals(schedule.Type?.Trim(), "lighting", StringComparison.OrdinalIgnoreCase)
-                        ? "led"
-                        : "pump";
+                    if (matchEnd)
+                    {
+                        var triggerKey = $"{schedule.Id}:end";
+                        if (!_lastTriggeredMinute.TryGetValue(triggerKey, out var prev) || prev != minuteKey)
+                        {
+                            _lastTriggeredMinute[triggerKey] = minuteKey;
+                            var offType = string.Equals(schedule.Type?.Trim(), "lighting", StringComparison.OrdinalIgnoreCase)
+                                ? "led"
+                                : "pump";
 
-                    await SafeQueueCommandAsync(deviceService, target, offType, "off", ct);
+                            await SafeQueueCommandAsync(GetDeviceService(), target, offType, "off", ct);
+                        }
+                    }
                 }
+            }
+            finally
+            {
+                lazyScope?.Dispose();
             }
         }
 
@@ -144,12 +159,11 @@ namespace IoTBackend.Services
                     try
                     {
                         await Task.Delay(TimeSpan.FromSeconds(durationSeconds), ct);
-                        using var offScope = _scopeFactory.CreateScope();
-                        var offDb = offScope.ServiceProvider.GetRequiredService<IoTDbContext>();
                         bool stillExists = string.Equals(targetDevice, "all", StringComparison.OrdinalIgnoreCase)
-                            || await offDb.Devices.AsNoTracking().AnyAsync(d => d.DeviceId == targetDevice, ct);
+                            || await _stateStore.DeviceExistsAsync(targetDevice, ct);
                         if (!stillExists) return;
 
+                        using var offScope = _scopeFactory.CreateScope();
                         var scopedDeviceService = offScope.ServiceProvider.GetRequiredService<IDeviceService>();
                         await SafeQueueCommandAsync(scopedDeviceService, targetDevice, "pump", "off", ct);
                     }

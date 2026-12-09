@@ -14,23 +14,26 @@ using IoTBackend.Models;
 namespace IoTBackend.Services
 {
     /// <summary>
-    /// Periodically marks non-simulated hardware nodes offline when no telemetry is received
-    /// within the configured watchdog timeout and emits connection alerts.
+    /// Evaluates hardware heartbeats in memory every 5 seconds and only touches SQL Server
+    /// on the rare transition when an online non-simulated node crosses the offline timeout.
     /// </summary>
     public sealed class DeviceWatchdogService : BackgroundService
     {
         private readonly IServiceScopeFactory _scopeFactory;
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IRealtimeBroadcaster _broadcaster;
         private readonly IConfiguration _configuration;
         private readonly ILogger<DeviceWatchdogService> _logger;
 
         public DeviceWatchdogService(
             IServiceScopeFactory scopeFactory,
+            IRuntimeStateStore stateStore,
             IRealtimeBroadcaster broadcaster,
             IConfiguration configuration,
             ILogger<DeviceWatchdogService> logger)
         {
             _scopeFactory = scopeFactory;
+            _stateStore = stateStore;
             _broadcaster = broadcaster;
             _configuration = configuration;
             _logger = logger;
@@ -67,34 +70,28 @@ namespace IoTBackend.Services
             int timeoutSeconds = _configuration.GetValue("DeviceWatchdog:OfflineTimeoutSeconds", 15);
             if (timeoutSeconds < 5) timeoutSeconds = 5;
 
-            var cutoff = DateTime.UtcNow.AddSeconds(-timeoutSeconds);
+            var now = DateTime.UtcNow;
+            var cutoff = now.AddSeconds(-timeoutSeconds);
+
+            // Pure in-memory check (0 SQL queries when no device just went stale)
+            var staleSnapshots = await _stateStore.GetStaleOnlineHardwareDevicesAsync(cutoff, ct);
+            if (staleSnapshots.Count == 0) return;
 
             using var scope = _scopeFactory.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<IoTDbContext>();
-            var deviceService = scope.ServiceProvider.GetRequiredService<IDeviceService>();
 
-            var staleDevices = await db.Devices
-                .Where(d => d.IsOnline && !d.IsSimulated && d.LastSeen < cutoff)
-                .ToListAsync(ct);
+            var staleIds = staleSnapshots.Select(d => d.DeviceId).ToList();
+            await db.Devices
+                .Where(d => staleIds.Contains(d.DeviceId))
+                .ExecuteUpdateAsync(s => s.SetProperty(d => d.IsOnline, false), ct);
 
-            if (staleDevices.Count == 0) return;
-
-            var staleIds = staleDevices.Select(d => d.DeviceId).ToList();
-            var existingOpenConnectionAlerts = await db.AlertLogs
-                .AsNoTracking()
-                .Where(a => !a.Resolved && a.SensorType == "connection" && staleIds.Contains(a.DeviceId))
-                .Select(a => a.DeviceId)
-                .ToListAsync(ct);
-
-            var alertedSet = new HashSet<string>(existingOpenConnectionAlerts, StringComparer.OrdinalIgnoreCase);
             var createdAlerts = new List<AlertLog>();
-            var now = DateTime.UtcNow;
-
-            foreach (var device in staleDevices)
+            foreach (var device in staleSnapshots)
             {
                 device.IsOnline = false;
+                _stateStore.UpsertDevice(device, markPersistedNow: true);
 
-                if (!alertedSet.Contains(device.DeviceId))
+                if (!await _stateStore.HasOpenAlertAsync(device.DeviceId, "connection", ct))
                 {
                     var alert = new AlertLog
                     {
@@ -109,13 +106,19 @@ namespace IoTBackend.Services
                     };
                     db.AlertLogs.Add(alert);
                     createdAlerts.Add(alert);
-                    alertedSet.Add(device.DeviceId);
                 }
             }
 
-            await db.SaveChangesAsync(ct);
+            if (createdAlerts.Count > 0)
+            {
+                await db.SaveChangesAsync(ct);
+                foreach (var alert in createdAlerts)
+                {
+                    _stateStore.UpsertOpenAlert(alert);
+                }
+            }
 
-            foreach (var device in staleDevices)
+            foreach (var device in staleSnapshots)
             {
                 await _broadcaster.BroadcastDeviceUpdatedAsync(device, ct);
             }
@@ -125,7 +128,7 @@ namespace IoTBackend.Services
                 await _broadcaster.BroadcastAlertCreatedAsync(alert, ct);
             }
 
-            var stats = await deviceService.ComputeStatsAsync(ct);
+            var stats = await _stateStore.ComputeStatsAsync(ct);
             await _broadcaster.BroadcastStatsUpdatedAsync(stats, ct);
         }
     }

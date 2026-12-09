@@ -19,18 +19,21 @@ namespace IoTBackend.Controllers
     {
         private readonly IDeviceService _deviceService;
         private readonly IoTDbContext _context;
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IRealtimeBroadcaster _broadcaster;
         private readonly IDeviceAuthenticator _auth;
 
         public HardwareController(
             IDeviceService deviceService,
             IoTDbContext context,
+            IRuntimeStateStore stateStore,
             IRealtimeBroadcaster broadcaster,
             IDeviceAuthenticator auth)
         {
             _auth = auth;
             _deviceService = deviceService;
             _context = context;
+            _stateStore = stateStore;
             _broadcaster = broadcaster;
         }
 
@@ -122,9 +125,9 @@ namespace IoTBackend.Controllers
                 .Where(c => c.Status == "Pending" || c.Status == "Sent")
                 .ToListAsync(ct);
 
-            var history = await _context.DeviceCommands
+            int removedHistory = await _context.DeviceCommands
                 .Where(c => c.Status == "Executed" || c.Status == "Failed")
-                .ToListAsync(ct);
+                .ExecuteDeleteAsync(ct);
 
             if (active.Count > 0)
             {
@@ -135,24 +138,20 @@ namespace IoTBackend.Controllers
                     cmd.ExecutedAt = now;
                     cmd.Response = "Cleared from queue by operator";
                 }
-            }
-
-            if (history.Count > 0)
-            {
-                _context.DeviceCommands.RemoveRange(history);
-            }
-
-            if (active.Count > 0 || history.Count > 0)
-            {
                 await _context.SaveChangesAsync(ct);
+            }
 
+            _stateStore.ClearAllActiveCommands();
+
+            if (active.Count > 0)
+            {
                 foreach (var cmd in active)
                 {
                     await _broadcaster.BroadcastCommandUpdatedAsync(cmd, ct);
                 }
             }
 
-            return Ok(new { cleared = active.Count, removedHistory = history.Count });
+            return Ok(new { cleared = active.Count, removedHistory });
         }
 
         private bool IsDeviceAuthorized(string deviceId)

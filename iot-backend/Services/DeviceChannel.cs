@@ -131,6 +131,7 @@ namespace IoTBackend.Services
                     await SendAsync(session, new { type = "ack_received", command_id = ack.CommandId, found = ok }, ct);
                     break;
                 case "ping":
+                    await service.RecordHeartbeatAsync(deviceId, callerIp, ct);
                     await SendAsync(session, new { type = "pong" }, ct);
                     break;
             }

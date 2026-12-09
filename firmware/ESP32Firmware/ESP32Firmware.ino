@@ -28,7 +28,7 @@
 #include <string.h>
 #include <strings.h>
 
-#define FIRMWARE_VERSION "2.0.0"
+#define FIRMWARE_VERSION "2.2.0"
 
 // ==========================================
 // NETWORK & CONFIGURATION CONSTANTS
@@ -122,13 +122,62 @@ int tdsSampleFilled = 0;
 unsigned long lastTdsSampleTime = 0;
 
 // ==========================================
-// TIME & SCHEDULING INTERVALS (non-blocking)
+// TIME, 3-GEAR ADAPTIVE TELEMETRY & DEADBANDS
 // ==========================================
+struct SensorSnapshot {
+  float moisture;
+  float waterTemp;
+  float ph;
+  float tds;
+  float waterLevel;
+  float dissolvedOxygen;
+  float ambientTemp;
+  float humidity;
+};
+
+enum AdaptiveGear {
+  GEAR_MANUAL_FIXED = 0,
+  GEAR_STEADY_CRUISE = 1,
+  GEAR_DELTA_BURST = 2,
+  GEAR_PUMP_TURBO = 3,
+  GEAR_PUMP_SETTLING = 4
+};
+
+const unsigned long LOCAL_SAMPLE_INTERVAL_MS = 1000;      // Always sample local probes every 1s
+const unsigned long ADAPTIVE_CRUISE_INTERVAL_MS = 30000;  // Gear 1: 30s steady-state cruise
+const unsigned long ADAPTIVE_FAST_INTERVAL_MS = 2000;     // Gear 2 & 3: 2s live telemetry stream
+const unsigned long PUMP_SETTLING_TAIL_MS = 25000;        // 25s post-pump mixing/soaking tail at 2s rate
+const unsigned long DELTA_BURST_HOLD_MS = 15000;          // Hold 2s stream for 15s after last sensor shift
+const unsigned long WS_HEARTBEAT_PING_INTERVAL_MS = 10000;// 10s lightweight WS ping (<15s watchdog)
+
+// Sensor delta deadbands for triggering Gear 2 (Delta Burst)
+const float DELTA_PH = 0.03f;
+const float DELTA_TDS_PPM = 10.0f;
+const float DELTA_WATER_TEMP_C = 0.20f;
+const float DELTA_AMBIENT_TEMP_C = 0.30f;
+const float DELTA_HUMIDITY_PCT = 1.5f;
+const float DELTA_WATER_LEVEL_PCT = 1.0f;
+const float DELTA_MOISTURE_PCT = 1.5f;
+const float DELTA_DO_MGL = 0.15f;
+
+bool adaptiveTelemetryMode = true;           // Default: 3-gear adaptive (30s cruise / 2s active)
+unsigned long manualSensorIntervalMs = 2000; // Used when operator sets a fixed interval > 0
+unsigned long lastLocalSampleTime = 0;
 unsigned long lastSensorTime = 0;
-unsigned long sensorInterval = 2000; // Telemetry uploaded every 2 seconds
+unsigned long lastWsActivityTime = 0;
+
+bool hasLastSentSnapshot = false;
+SensorSnapshot latestSnapshot = {0, 0, 0, 0, 0, 0, 0, 0};
+SensorSnapshot lastSentSnapshot = {0, 0, 0, 0, 0, 0, 0, 0};
+
+bool pumpSettlingActive = false;
+unsigned long pumpStoppedAtMs = 0;
+bool deltaBurstActive = false;
+unsigned long lastDeltaDetectedAtMs = 0;
+AdaptiveGear lastLoggedGear = (AdaptiveGear)(-1);
 
 unsigned long lastCommandTime = 0;
-const unsigned long commandInterval = 5000; // Poll commands every 5 seconds when sensorInterval > 2500ms
+const unsigned long commandInterval = 5000; // HTTP fallback command poll interval when interval > 2.5s
 bool midCycleCommandChecked = false;
 
 // Pump Duration state variables (non-blocking pump running)
@@ -150,7 +199,12 @@ void urlEncode(const char *src, char *dst, size_t dstSize);
 bool beginHttpClient(HTTPClient &http, const char *url);
 bool isSafeOutputGpio(int pin);
 bool parseStrictInt(const char *str, int &outVal);
-void uploadSensorData();
+SensorSnapshot sampleLocalSensors();
+bool exceedsSensorDeadband(const SensorSnapshot &cur, const SensorSnapshot &ref);
+unsigned long computeEffectiveIntervalMs(AdaptiveGear *outGear);
+void logGearTransitionIfNeeded(AdaptiveGear gear, unsigned long intervalMs);
+void setPumpRelayState(bool turnOn);
+bool uploadSensorSnapshot(const SensorSnapshot &snap);
 void fetchPendingCommands();
 void parseAndExecuteCommands(const String &jsonPayload);
 void executeCommand(int cmdId, const char *type, const char *value);
@@ -161,6 +215,7 @@ bool sendTelemetryOverWebSocket(float moisture, float waterTemp, float ph, float
                                 float dissolvedOxygen, float ambientTemp, float humidity);
 bool wasRecentlyExecuted(int cmdId);
 void rememberExecuted(int cmdId);
+float readFilteredVoltage(uint8_t pin);
 float readPhSensor();
 void sampleTdsSensor();
 float getMedianNum(const int bArray[], int iFilterLen);
@@ -225,7 +280,7 @@ void setup() {
 }
 
 // ==========================================
-// MAIN POLLING LOOP
+// MAIN POLLING & 3-GEAR ADAPTIVE TELEMETRY LOOP
 // ==========================================
 void loop() {
   // Ensure network connection remains active
@@ -235,30 +290,80 @@ void loop() {
 
   unsigned long currentMillis = millis();
 
-  // 0. Non-blocking Gravity TDS sensor sampling (every 40ms into median buffer)
+  // 0. Non-blocking Gravity TDS sensor sampling (every 40ms into 30-sample median buffer)
   if (ENABLE_TDS_SENSOR &&
       currentMillis - lastTdsSampleTime >= TDS_SAMPLE_INTERVAL) {
     lastTdsSampleTime = currentMillis;
     sampleTdsSensor();
   }
 
-  // 1. Non-blocking telemetry post loop (or immediate sync on actuator change)
+  // 1. Non-blocking peristaltic pump timer execution (evaluated before telemetry check)
+  if (isPumpActive && (currentMillis - pumpStartTime >= pumpDurationMs)) {
+    isPumpActive = false;
+    setPumpRelayState(false); // Enters 25s post-pump settling tail & marks telemetryDirty
+    Serial.println(
+        "[PUMP] Non-blocking duration cycle completed. Relay turned OFF (entering 25s settling tail).");
+  }
+
+  // Expire settling tail and delta burst windows cleanly (millis()-rollover safe)
+  if (pumpSettlingActive &&
+      (currentMillis - pumpStoppedAtMs >= PUMP_SETTLING_TAIL_MS)) {
+    pumpSettlingActive = false;
+  }
+  if (deltaBurstActive &&
+      (currentMillis - lastDeltaDetectedAtMs >= DELTA_BURST_HOLD_MS)) {
+    deltaBurstActive = false;
+  }
+
+  // 2. Local 1s probe sampling + 3-Gear Adaptive Network Scheduler
   bool telemetryTriggered = false;
-  if (telemetryDirty || (currentMillis - lastSensorTime >= sensorInterval)) {
+  bool timeToSampleLocal =
+      telemetryDirty || !hasLastSentSnapshot ||
+      (currentMillis - lastLocalSampleTime >= LOCAL_SAMPLE_INTERVAL_MS);
+
+  if (timeToSampleLocal) {
+    lastLocalSampleTime = currentMillis;
+    latestSnapshot = sampleLocalSensors();
+
+    if (adaptiveTelemetryMode && hasLastSentSnapshot &&
+        exceedsSensorDeadband(latestSnapshot, lastSentSnapshot)) {
+      deltaBurstActive = true;
+      lastDeltaDetectedAtMs = currentMillis;
+    }
+  }
+
+  AdaptiveGear activeGear = GEAR_STEADY_CRUISE;
+  unsigned long effectiveInterval = computeEffectiveIntervalMs(&activeGear);
+  logGearTransitionIfNeeded(activeGear, effectiveInterval);
+
+  if (telemetryDirty || !hasLastSentSnapshot ||
+      (currentMillis - lastSensorTime >= effectiveInterval)) {
+    if (!timeToSampleLocal) {
+      latestSnapshot = sampleLocalSensors();
+    }
     telemetryDirty = false;
     midCycleCommandChecked = false;
-    uploadSensorData();
+    if (uploadSensorSnapshot(latestSnapshot)) {
+      lastSentSnapshot = latestSnapshot;
+      hasLastSentSnapshot = true;
+    }
     lastSensorTime = millis();
     telemetryTriggered = true;
   }
 
-  // 2. Non-blocking command fetch loop (avoid colliding on the same loop tick as telemetry)
+  // 3. Lightweight 10s WebSocket heartbeat ping during 30s steady cruise
+  if (!telemetryTriggered && wsConnected &&
+      (currentMillis - lastWsActivityTime >= WS_HEARTBEAT_PING_INTERVAL_MS)) {
+    if (wsClient.sendTXT("{\"type\":\"ping\"}")) {
+      lastWsActivityTime = currentMillis;
+    }
+  }
+
+  // 4. Non-blocking HTTP command fetch fallback when WebSocket is disconnected
   if (!telemetryTriggered && !wsConnected) {
-    if (sensorInterval <= 2500) {
-      // uploadSensorData() already receives inline commands every <= 2.5s;
-      // stagger GET polling mid-cycle (1000ms after upload) to avoid collisions.
+    if (effectiveInterval <= 2500) {
       unsigned long staggerDelay =
-          (sensorInterval <= 1500) ? (sensorInterval / 2) : 1000;
+          (effectiveInterval <= 1500) ? (effectiveInterval / 2) : 1000;
       if (!midCycleCommandChecked &&
           (currentMillis - lastSensorTime >= staggerDelay)) {
         midCycleCommandChecked = true;
@@ -268,19 +373,6 @@ void loop() {
     } else if (currentMillis - lastCommandTime >= commandInterval) {
       lastCommandTime = currentMillis;
       fetchPendingCommands();
-    }
-  }
-
-  // 3. Non-blocking peristaltic pump timer execution
-  if (isPumpActive) {
-    if (currentMillis - pumpStartTime >= pumpDurationMs) {
-      // Duration reached! Shut down the pump relay and sync state immediately
-      isPumpActive = false;
-      currentPumpState = false;
-      digitalWrite(PUMP_RELAY_PIN, LOW);
-      telemetryDirty = true;
-      Serial.println(
-          "[PUMP] Non-blocking duration cycle completed. Relay turned OFF.");
     }
   }
 }
@@ -390,45 +482,135 @@ bool parseStrictInt(const char *str, int &outVal) {
 }
 
 // ==========================================
-// TELEMETRY UPLOAD ROUTINES
+// 3-GEAR ADAPTIVE SAMPLING & TELEMETRY UPLOAD
 // ==========================================
-void uploadSensorData() {
+SensorSnapshot sampleLocalSensors() {
+  SensorSnapshot s;
+  s.waterTemp = ENABLE_WATER_TEMP_SENSOR ? readWaterTempSensor() : 0.0f;
+  s.ph = ENABLE_PH_SENSOR ? readPhSensor() : 0.0f;
+  float tdsTempC = ENABLE_WATER_TEMP_SENSOR ? s.waterTemp : TDS_DEFAULT_TEMP_C;
+  s.tds = ENABLE_TDS_SENSOR ? readTdsSensor(tdsTempC) : 0.0f;
+  s.waterLevel = ENABLE_WATER_LEVEL_SENSOR ? readWaterLevelSensor() : 0.0f;
+  s.dissolvedOxygen = ENABLE_DO_SENSOR ? readDissolvedOxygenSensor() : 0.0f;
+  s.ambientTemp = ENABLE_AMBIENT_TEMP_SENSOR ? readAmbientTempSensor() : 0.0f;
+  s.humidity = ENABLE_HUMIDITY_SENSOR ? readHumiditySensor() : 0.0f;
+  s.moisture = ENABLE_MOISTURE_SENSOR ? readMoistureSensor() : 0.0f;
+  return s;
+}
+
+bool exceedsSensorDeadband(const SensorSnapshot &cur,
+                           const SensorSnapshot &ref) {
+  if (ENABLE_PH_SENSOR && fabsf(cur.ph - ref.ph) >= DELTA_PH)
+    return true;
+  if (ENABLE_TDS_SENSOR && fabsf(cur.tds - ref.tds) >= DELTA_TDS_PPM)
+    return true;
+  if (ENABLE_WATER_TEMP_SENSOR &&
+      fabsf(cur.waterTemp - ref.waterTemp) >= DELTA_WATER_TEMP_C)
+    return true;
+  if (ENABLE_WATER_LEVEL_SENSOR &&
+      fabsf(cur.waterLevel - ref.waterLevel) >= DELTA_WATER_LEVEL_PCT)
+    return true;
+  if (ENABLE_MOISTURE_SENSOR &&
+      fabsf(cur.moisture - ref.moisture) >= DELTA_MOISTURE_PCT)
+    return true;
+  if (ENABLE_DO_SENSOR &&
+      fabsf(cur.dissolvedOxygen - ref.dissolvedOxygen) >= DELTA_DO_MGL)
+    return true;
+  if (ENABLE_AMBIENT_TEMP_SENSOR &&
+      fabsf(cur.ambientTemp - ref.ambientTemp) >= DELTA_AMBIENT_TEMP_C)
+    return true;
+  if (ENABLE_HUMIDITY_SENSOR &&
+      fabsf(cur.humidity - ref.humidity) >= DELTA_HUMIDITY_PCT)
+    return true;
+  return false;
+}
+
+unsigned long computeEffectiveIntervalMs(AdaptiveGear *outGear) {
+  if (!adaptiveTelemetryMode) {
+    if (outGear)
+      *outGear = GEAR_MANUAL_FIXED;
+    return manualSensorIntervalMs;
+  }
+  if (currentPumpState) {
+    if (outGear)
+      *outGear = GEAR_PUMP_TURBO;
+    return ADAPTIVE_FAST_INTERVAL_MS;
+  }
+  if (pumpSettlingActive) {
+    if (outGear)
+      *outGear = GEAR_PUMP_SETTLING;
+    return ADAPTIVE_FAST_INTERVAL_MS;
+  }
+  if (deltaBurstActive) {
+    if (outGear)
+      *outGear = GEAR_DELTA_BURST;
+    return ADAPTIVE_FAST_INTERVAL_MS;
+  }
+  if (outGear)
+    *outGear = GEAR_STEADY_CRUISE;
+  return ADAPTIVE_CRUISE_INTERVAL_MS;
+}
+
+void logGearTransitionIfNeeded(AdaptiveGear gear, unsigned long intervalMs) {
+  if (gear == lastLoggedGear)
+    return;
+  lastLoggedGear = gear;
+
+  switch (gear) {
+  case GEAR_PUMP_TURBO:
+    Serial.println("[ADAPTIVE] Gear 3 -> PUMP / DOSING TURBO (2s live stream)");
+    break;
+  case GEAR_PUMP_SETTLING:
+    Serial.println(
+        "[ADAPTIVE] Gear 3b -> POST-PUMP SETTLING TAIL (2s stream for 25s)");
+    break;
+  case GEAR_DELTA_BURST:
+    Serial.println(
+        "[ADAPTIVE] Gear 2 -> DELTA BURST (sensor shift detected; 2s stream)");
+    break;
+  case GEAR_STEADY_CRUISE:
+    Serial.println(
+        "[ADAPTIVE] Gear 1 -> STEADY CRUISE (30s telemetry + 10s WS ping)");
+    break;
+  case GEAR_MANUAL_FIXED:
+    Serial.printf("[ADAPTIVE] Manual fixed override (%lu ms)\n", intervalMs);
+    break;
+  }
+}
+
+void setPumpRelayState(bool turnOn) {
+  if (currentPumpState && !turnOn) {
+    pumpSettlingActive = true;
+    pumpStoppedAtMs = millis();
+  } else if (turnOn) {
+    pumpSettlingActive = false;
+  }
+  currentPumpState = turnOn;
+  digitalWrite(PUMP_RELAY_PIN, turnOn ? HIGH : LOW);
+  telemetryDirty = true;
+}
+
+bool uploadSensorSnapshot(const SensorSnapshot &snap) {
   if (WiFi.status() != WL_CONNECTED)
-    return;
+    return false;
 
-  // Gather sensor signals (unconnected/disabled sensors report 0.0)
-  float rawWaterTemp = ENABLE_WATER_TEMP_SENSOR ? readWaterTempSensor() : 0.0;
-  float rawPh = ENABLE_PH_SENSOR ? readPhSensor() : 0.0;
-  // Use 25.0 °C reference for TDS compensation when water temp sensor is disabled
-  float tdsTempC = ENABLE_WATER_TEMP_SENSOR ? rawWaterTemp : TDS_DEFAULT_TEMP_C;
-  float rawTds = ENABLE_TDS_SENSOR ? readTdsSensor(tdsTempC) : 0.0;
-  float rawWaterLevel =
-      ENABLE_WATER_LEVEL_SENSOR ? readWaterLevelSensor() : 0.0;
-  float rawDO = ENABLE_DO_SENSOR ? readDissolvedOxygenSensor() : 0.0;
-  float rawAmbientTemp =
-      ENABLE_AMBIENT_TEMP_SENSOR ? readAmbientTempSensor() : 0.0;
-  float rawHumidity = ENABLE_HUMIDITY_SENSOR ? readHumiditySensor() : 0.0;
-  float rawMoisture = ENABLE_MOISTURE_SENSOR ? readMoistureSensor() : 0.0;
+  Serial.println("\n[TELEMETRY] Transmitting readings:");
+  Serial.printf(" - pH: %.2f%s | TDS: %.1f ppm%s | WaterTemp: %.1f C%s\n",
+                snap.ph, ENABLE_PH_SENSOR ? "" : " (off)", snap.tds,
+                ENABLE_TDS_SENSOR ? "" : " (off)", snap.waterTemp,
+                ENABLE_WATER_TEMP_SENSOR ? "" : " (off)");
+  Serial.printf(" - Level: %.1f%%%s | Moisture: %.1f%%%s | DO: %.2f mg/L%s\n",
+                snap.waterLevel, ENABLE_WATER_LEVEL_SENSOR ? "" : " (off)",
+                snap.moisture, ENABLE_MOISTURE_SENSOR ? "" : " (off)",
+                snap.dissolvedOxygen, ENABLE_DO_SENSOR ? "" : " (off)");
 
-  Serial.println("\n[TELEMETRY] Gathering local readings:");
-  Serial.printf(" - pH: %.2f%s\n", rawPh, ENABLE_PH_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Nutrients (TDS): %.1f ppm%s\n", rawTds,
-                ENABLE_TDS_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Water Temperature: %.1f °C%s\n", rawWaterTemp,
-                ENABLE_WATER_TEMP_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Reservoir Level: %.1f %%%s\n", rawWaterLevel,
-                ENABLE_WATER_LEVEL_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Dissolved Oxygen: %.2f mg/L%s\n", rawDO,
-                ENABLE_DO_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Greenhouse Ambient: %.1f °C%s, %.1f %% RH%s\n",
-                rawAmbientTemp, ENABLE_AMBIENT_TEMP_SENSOR ? "" : " (disabled)",
-                rawHumidity, ENABLE_HUMIDITY_SENSOR ? "" : " (disabled)");
-  Serial.printf(" - Root Moisture: %.1f %%%s\n", rawMoisture,
-                ENABLE_MOISTURE_SENSOR ? "" : " (disabled)");
-
-  if (wsConnected && sendTelemetryOverWebSocket(rawMoisture, rawWaterTemp, rawPh, rawTds, rawWaterLevel, rawDO,
-                                                rawAmbientTemp, rawHumidity)) {
-    return;
+  if (wsConnected &&
+      sendTelemetryOverWebSocket(snap.moisture, snap.waterTemp, snap.ph,
+                                 snap.tds, snap.waterLevel,
+                                 snap.dissolvedOxygen, snap.ambientTemp,
+                                 snap.humidity)) {
+    lastWsActivityTime = millis();
+    return true;
   }
 
   char postUrl[192];
@@ -437,7 +619,7 @@ void uploadSensorData() {
   HTTPClient http;
   if (!beginHttpClient(http, postUrl)) {
     Serial.println("[ERROR] Failed to initialize HTTP telemetry client");
-    return;
+    return false;
   }
   http.addHeader("Content-Type", "application/x-www-form-urlencoded");
 
@@ -451,23 +633,25 @@ void uploadSensorData() {
       "device_id=%s&sensor_value=%.2f&temperature=%.2f&ph=%.2f&tds=%.1f"
       "&water_level=%.2f&dissolved_oxygen=%.2f&ambient_temp=%.2f&humidity=%.2f"
       "&led_state=%s&pump_state=%s&active_sensors=%s&firmware_version=%s",
-      encodedDeviceId, rawMoisture, rawWaterTemp, rawPh, rawTds,
-      rawWaterLevel, rawDO, rawAmbientTemp, rawHumidity,
+      encodedDeviceId, snap.moisture, snap.waterTemp, snap.ph, snap.tds,
+      snap.waterLevel, snap.dissolvedOxygen, snap.ambientTemp, snap.humidity,
       currentLedState ? "on" : "off", currentPumpState ? "on" : "off",
       activeSensors, FIRMWARE_VERSION);
 
   if (bodyLen < 0 || bodyLen >= (int)sizeof(postBody)) {
     Serial.println("[ERROR] Telemetry payload exceeded postBody buffer");
     http.end();
-    return;
+    return false;
   }
 
   int httpCode = http.POST((uint8_t *)postBody, (size_t)bodyLen);
+  bool sentOk = false;
 
   if (httpCode > 0) {
     String response = http.getString();
     if (httpCode == HTTP_CODE_OK) {
       Serial.printf("[TELEMETRY] Post successful. Status code: %d\n", httpCode);
+      sentOk = true;
       // Backend records data and outputs inline list of pending commands immediately
       parseAndExecuteCommands(response);
     } else {
@@ -479,6 +663,7 @@ void uploadSensorData() {
                   http.errorToString(httpCode).c_str());
   }
   http.end();
+  return sentOk;
 }
 
 // ==========================================
@@ -575,20 +760,20 @@ void executeCommand(int cmdId, const char *type, const char *value) {
                     currentLedState ? "ON" : "OFF");
     }
   } else if (strcmp(type, "pump") == 0) {
+    bool targetPumpOn = false;
     if (strcasecmp(value, "on") == 0 || strcmp(value, "1") == 0) {
       isPumpActive = false; // Disables any active duration timer
-      currentPumpState = true;
+      targetPumpOn = true;
     } else if (strcasecmp(value, "off") == 0 || strcmp(value, "0") == 0) {
       isPumpActive = false;
-      currentPumpState = false;
+      targetPumpOn = false;
     } else {
       status = "Failed";
       responseMsg = "Invalid pump state (use on/off/1/0)";
     }
 
     if (strcmp(status, "Executed") == 0) {
-      digitalWrite(PUMP_RELAY_PIN, currentPumpState ? HIGH : LOW);
-      telemetryDirty = true;
+      setPumpRelayState(targetPumpOn);
       Serial.printf("[RELAY] 💧 Peristaltic Pump written: %s\n",
                     currentPumpState ? "ON" : "OFF");
     }
@@ -597,12 +782,10 @@ void executeCommand(int cmdId, const char *type, const char *value) {
     if (parseStrictInt(value, durationSec) && durationSec >= 1 &&
         durationSec <= 300) { // 5-minute maximum safety cap
       isPumpActive = true;
-      currentPumpState = true;
       pumpStartTime = millis();
       pumpDurationMs = (unsigned long)durationSec * 1000UL;
+      setPumpRelayState(true);
 
-      digitalWrite(PUMP_RELAY_PIN, HIGH);
-      telemetryDirty = true;
       Serial.printf("[RELAY] 💧 Pump duration trigger. Running for %d seconds "
                     "(non-blocking).\n",
                     durationSec);
@@ -625,17 +808,26 @@ void executeCommand(int cmdId, const char *type, const char *value) {
     ESP.restart();
     return; // Will not reach
   } else if (strcmp(type, "sensor_interval") == 0) {
-    int newInterval = 0;
-    if (parseStrictInt(value, newInterval) && newInterval >= 1 &&
-        newInterval <= 3600) {
-      sensorInterval = (unsigned long)newInterval * 1000UL;
+    int newInterval = -1;
+    if (strcasecmp(value, "adaptive") == 0 ||
+        (parseStrictInt(value, newInterval) && newInterval == 0)) {
+      adaptiveTelemetryMode = true;
+      telemetryDirty = true;
+      Serial.println(
+          "[SYSTEM] 3-gear adaptive telemetry enabled (30s cruise / 2s active).");
+      responseMsg = "3-gear adaptive telemetry enabled (30s/2s)";
+    } else if (parseStrictInt(value, newInterval) && newInterval >= 1 &&
+               newInterval <= 3600) {
+      adaptiveTelemetryMode = false;
+      manualSensorIntervalMs = (unsigned long)newInterval * 1000UL;
+      telemetryDirty = true;
       Serial.printf(
-          "[SYSTEM] Telemetry upload interval updated to %d seconds.\n",
+          "[SYSTEM] Fixed telemetry upload interval set to %d seconds.\n",
           newInterval);
-      responseMsg = "Telemetry interval updated";
+      responseMsg = "Fixed telemetry interval updated";
     } else {
       status = "Failed";
-      responseMsg = "Interval out of bounds (1-3600 seconds)";
+      responseMsg = "Interval must be adaptive/0 or 1-3600 seconds";
     }
   } else if (strcmp(type, "gpio_write") == 0) {
     const char *colon = strchr(value, ':');
@@ -682,8 +874,7 @@ void executeCommand(int cmdId, const char *type, const char *value) {
             telemetryDirty = true;
           } else if (pin == PUMP_RELAY_PIN) {
             isPumpActive = false;
-            currentPumpState = targetHigh;
-            telemetryDirty = true;
+            setPumpRelayState(targetHigh);
           }
 
           Serial.printf("[GPIO] Pin %d written: %s\n", pin,
@@ -718,6 +909,7 @@ void confirmCommandToServer(int cmdId, const char *status,
              "{\"type\":\"ack\",\"command_id\":%d,\"status\":\"%s\",\"response\":\"%s\"}", cmdId,
              status, safeResp);
     if (wsClient.sendTXT(ackJson)) {
+      lastWsActivityTime = millis();
       Serial.printf("[CONFIRM] Command %d resolved as %s (WebSocket).\n", cmdId, status);
       return;
     }
@@ -810,6 +1002,7 @@ void onWebSocketEvent(WStype_t type, uint8_t *payload, size_t length) {
   switch (type) {
   case WStype_CONNECTED:
     wsConnected = true;
+    lastWsActivityTime = millis();
     Serial.println("[WS] Connected");
     telemetryDirty = true;
     break;
@@ -859,10 +1052,19 @@ bool sendTelemetryOverWebSocket(float moisture, float waterTemp, float ph, float
 // ==========================================
 // CALIBRATION & ANALOG SENSOR READ ROUTINES
 // ==========================================
+float readFilteredVoltage(uint8_t pin) {
+  // 9-sample median filter (<0.5 ms) eliminates single-read ESP32 12-bit ADC spikes
+  const int SAMPLES = 9;
+  int mvBuf[SAMPLES];
+  for (int i = 0; i < SAMPLES; i++) {
+    int rawAdc = analogRead(pin);
+    mvBuf[i] = (rawAdc == 0) ? 0 : analogReadMilliVolts(pin);
+  }
+  return getMedianNum(mvBuf, SAMPLES) / 1000.0f;
+}
+
 float readPhSensor() {
-  int rawAdc = analogRead(PIN_PH_PROBE);
-  float voltage =
-      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_PH_PROBE) / 1000.0f);
+  float voltage = readFilteredVoltage(PIN_PH_PROBE);
   // Standard pH probe has a negative Nernst slope (~ -59.16 mV/pH), calibrated around pH 7.0 at 1.65V
   float ph = 7.0f + (1.65f - voltage) * 3.5f;
   if (ph < 0.0f)
@@ -958,14 +1160,7 @@ float readWaterTempSensor() {
 }
 
 float readWaterLevelSensor() {
-  const int samples = 10;
-  float totalVoltage = 0.0f;
-  for (int i = 0; i < samples; i++) {
-    int rawAdc = analogRead(PIN_WATER_LEVEL);
-    totalVoltage +=
-        (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_WATER_LEVEL) / 1000.0f);
-  }
-  float voltage = totalVoltage / samples;
+  float voltage = readFilteredVoltage(PIN_WATER_LEVEL);
   float span = WATER_LEVEL_FULL_VOLTAGE - WATER_LEVEL_DRY_VOLTAGE;
   if (span <= 0.001f) {
     return 0.0f;
@@ -979,9 +1174,7 @@ float readWaterLevelSensor() {
 }
 
 float readDissolvedOxygenSensor() {
-  int rawAdc = analogRead(PIN_DO_PROBE);
-  float voltage =
-      (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_DO_PROBE) / 1000.0f);
+  float voltage = readFilteredVoltage(PIN_DO_PROBE);
   // Dissolved Oxygen mapping placeholder: DO (mg/L) = 16/3 * voltage
   float dissolvedOxygen = (16.0f / 3.0f) * voltage;
   if (dissolvedOxygen < 0.0f)
@@ -1002,14 +1195,7 @@ float readHumiditySensor() {
 }
 
 float readMoistureSensor() {
-  const int samples = 10;
-  float totalVoltage = 0.0f;
-  for (int i = 0; i < samples; i++) {
-    int rawAdc = analogRead(PIN_MOISTURE);
-    totalVoltage +=
-        (rawAdc == 0) ? 0.0f : (analogReadMilliVolts(PIN_MOISTURE) / 1000.0f);
-  }
-  float voltage = totalVoltage / samples;
+  float voltage = readFilteredVoltage(PIN_MOISTURE);
   // Inverted sensor: high voltage = dry (0%), low voltage = wet (100%)
   float span = MOISTURE_DRY_VOLTAGE - MOISTURE_WET_VOLTAGE;
   if (span <= 0.001f) {

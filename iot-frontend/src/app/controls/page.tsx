@@ -354,36 +354,52 @@ export default function ControlsPage() {
                 <div className="bg-surface p-4 rounded-2xl border border-border/50 flex flex-col justify-between">
                   <div>
                     <h4 className="font-bold text-xs text-text uppercase">
-                      Custom Sensor Polling Interval
+                      Telemetry Reporting Mode
                     </h4>
                     <p className="text-[10px] text-text-muted mt-1 mb-2 leading-relaxed">
-                      Adjust the frequency (in seconds) that the controller sends
-                      telemetry back to <code>/sensor-data</code>.
+                      Default <strong>3-Gear Adaptive</strong> cruises at 30s, shifting automatically to <strong>2s live streaming</strong> during pump runs (+25s settling tail) or sensor shifts.
                     </p>
                     <input
                       type="number"
                       min={1}
                       value={customPollInterval}
                       onChange={(e) => setCustomPollInterval(e.target.value)}
-                      placeholder="Interval in seconds..."
-                      className="w-full bg-white border border-border px-3 py-1.5 rounded-lg text-xs focus:outline-none focus:border-primary mb-4 font-mono"
+                      placeholder="Fixed interval in seconds..."
+                      className="w-full bg-white border border-border px-3 py-1.5 rounded-lg text-xs focus:outline-none focus:border-primary mb-3 font-mono"
                     />
                   </div>
-                  <button
-                    disabled={isSubmitting !== null}
-                    onClick={() =>
-                      sendCommand(
-                        "sensor_interval",
-                        customPollInterval,
-                        "interval_esp"
-                      )
-                    }
-                    className="py-2.5 rounded-xl border border-primary/20 text-primary-dark bg-primary-light hover:bg-primary hover:text-white text-xs font-semibold text-center transition-all"
-                  >
-                    {isSubmitting === "interval_esp"
-                      ? "Queuing..."
-                      : `Set Interval to ${customPollInterval}s`}
-                  </button>
+                  <div className="grid grid-cols-1 gap-2">
+                    <button
+                      disabled={isSubmitting !== null}
+                      onClick={() =>
+                        sendCommand(
+                          "sensor_interval",
+                          "adaptive",
+                          "adaptive_interval_esp"
+                        )
+                      }
+                      className="py-2 rounded-xl border border-emerald-600/20 text-emerald-800 bg-emerald-50 hover:bg-emerald-600 hover:text-white text-xs font-semibold text-center transition-all"
+                    >
+                      {isSubmitting === "adaptive_interval_esp"
+                        ? "Queuing..."
+                        : "Use 3-Gear Adaptive (30s / 2s)"}
+                    </button>
+                    <button
+                      disabled={isSubmitting !== null}
+                      onClick={() =>
+                        sendCommand(
+                          "sensor_interval",
+                          customPollInterval,
+                          "interval_esp"
+                        )
+                      }
+                      className="py-2 rounded-xl border border-primary/20 text-primary-dark bg-primary-light hover:bg-primary hover:text-white text-xs font-semibold text-center transition-all"
+                    >
+                      {isSubmitting === "interval_esp"
+                        ? "Queuing..."
+                        : `Set Fixed Interval to ${customPollInterval}s`}
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

@@ -14,22 +14,23 @@ namespace IoTBackend.Controllers
     public class SettingsController : ControllerBase
     {
         private readonly IoTDbContext _context;
+        private readonly IRuntimeStateStore _stateStore;
         private readonly IRealtimeBroadcaster _broadcaster;
 
-        public SettingsController(IoTDbContext context, IRealtimeBroadcaster broadcaster)
+        public SettingsController(
+            IoTDbContext context,
+            IRuntimeStateStore stateStore,
+            IRealtimeBroadcaster broadcaster)
         {
             _context = context;
+            _stateStore = stateStore;
             _broadcaster = broadcaster;
         }
 
         [HttpGet]
         public async Task<IActionResult> GetSettings(CancellationToken ct)
         {
-            var settings = await _context.SystemSettings
-                .AsNoTracking()
-                .OrderBy(s => s.Id)
-                .FirstOrDefaultAsync(ct) ?? new SystemSettings();
-
+            var settings = await _stateStore.GetSettingsAsync(ct);
             return Ok(settings);
         }
 
@@ -53,7 +54,9 @@ namespace IoTBackend.Controllers
                 newSettings.Id = 0;
                 _context.SystemSettings.Add(newSettings);
                 await _context.SaveChangesAsync(ct);
+                _stateStore.SetSettings(newSettings);
                 await _broadcaster.BroadcastSettingsUpdatedAsync(newSettings, ct);
+                await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
                 return Ok(newSettings);
             }
 
@@ -72,19 +75,10 @@ namespace IoTBackend.Controllers
             settings.HumidityMax = newSettings.HumidityMax;
 
             await _context.SaveChangesAsync(ct);
+            _stateStore.SetSettings(settings);
             await _broadcaster.BroadcastSettingsUpdatedAsync(settings, ct);
+            await _broadcaster.BroadcastStatsUpdatedAsync(await _stateStore.ComputeStatsAsync(ct), ct);
             return Ok(settings);
-        }
-
-        private static string? Validate(SystemSettings s)
-        {
-            if (s.PhMin >= s.PhMax) return "pH minimum must be lower than maximum.";
-            if (s.TdsMin >= s.TdsMax) return "TDS minimum must be lower than maximum.";
-            if (s.TempMin >= s.TempMax) return "Temperature minimum must be lower than maximum.";
-            if (s.HumidityMin > s.HumidityMax) return "Humidity minimum must not exceed maximum.";
-            if (s.PhMin < 0 || s.PhMax > 14) return "pH thresholds must be within 0-14.";
-            if (s.CalibrationTdsFactor <= 0) return "TDS calibration factor must be greater than 0.";
-            return null;
         }
     }
 }

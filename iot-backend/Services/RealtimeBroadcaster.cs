@@ -16,6 +16,7 @@ namespace IoTBackend.Services
     /// </summary>
     public interface IRealtimeBroadcaster
     {
+        bool HasConnectedClients { get; }
         Task BroadcastTelemetryAsync(SensorData reading, CancellationToken ct = default);
         Task BroadcastDeviceUpdatedAsync(Device device, CancellationToken ct = default);
         Task BroadcastDeviceDeletedAsync(string deviceId, CancellationToken ct = default);
@@ -43,6 +44,8 @@ namespace IoTBackend.Services
             _hubContext = hubContext;
             _logger = logger;
         }
+
+        public bool HasConnectedClients => HydroponicsHub.HasConnectedClients;
 
         public Task BroadcastTelemetryAsync(SensorData reading, CancellationToken ct = default)
             => SafeSendAsync("TelemetryReceived", reading, ct);
@@ -85,6 +88,8 @@ namespace IoTBackend.Services
 
         private async Task SafeSendAsync<T>(string method, T payload, CancellationToken ct)
         {
+            if (!HydroponicsHub.HasConnectedClients) return;
+
             try
             {
                 await _hubContext.Clients.All.SendAsync(method, payload, ct);
@@ -101,6 +106,8 @@ namespace IoTBackend.Services
 
         private async Task SafeSendNoArgAsync(string method, CancellationToken ct)
         {
+            if (!HydroponicsHub.HasConnectedClients) return;
+
             try
             {
                 await _hubContext.Clients.All.SendAsync(method, ct);
